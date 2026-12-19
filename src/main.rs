@@ -175,14 +175,53 @@ fn load_config() -> Result<ScreencaptureConfig, String> {
     })
 }
 
+#[cfg(target_os = "linux")]
+fn load_config() -> Result<ScreencaptureConfig, String> {
+    let home = env::var_os("HOME")
+        .map(PathBuf::from)
+        .ok_or_else(|| "Could not determine HOME directory.".to_string())?;
+    let pictures = env::var_os("XDG_PICTURES_DIR")
+        .map(PathBuf::from)
+        .or_else(|| {
+            let output = Command::new("xdg-user-dir").arg("PICTURES").output().ok()?;
+            if !output.status.success() {
+                return None;
+            }
+            let path = String::from_utf8(output.stdout).ok()?;
+            let path = path.trim();
+            (!path.is_empty()).then(|| PathBuf::from(path))
+        })
+        .unwrap_or_else(|| home.join("Pictures"));
+    let location =
+        linux_screenshot_directory(&pictures, env::var_os("SCRNSHRT_DIR").map(PathBuf::from));
+
+    Ok(ScreencaptureConfig {
+        location,
+        custom_name: None,
+        custom_type: None,
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn linux_screenshot_directory(pictures: &Path, override_dir: Option<PathBuf>) -> PathBuf {
+    override_dir.unwrap_or_else(|| {
+        let screenshots = pictures.join("Screenshots");
+        if screenshots.is_dir() {
+            screenshots
+        } else {
+            pictures.to_path_buf()
+        }
+    })
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn windows_screenshot_directory(home: &Path, override_dir: Option<PathBuf>) -> PathBuf {
     override_dir.unwrap_or_else(|| home.join("OneDrive").join("Pictures").join("Screenshots"))
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn load_config() -> Result<ScreencaptureConfig, String> {
-    Err("scrnshrt currently supports macOS and Windows.".to_string())
+    Err("scrnshrt currently supports macOS, Windows, and Linux.".to_string())
 }
 
 fn has_supported_extension(path: &Path, custom_type: Option<&str>) -> bool {
@@ -268,11 +307,18 @@ where
 {
     let entries = fs::read_dir(&config.location).map_err(|err| {
         if err.kind() == io::ErrorKind::PermissionDenied {
-            format!(
-                "Permission denied reading '{}'.\n\
-                 Grant your terminal access in System Settings > Privacy & Security > Files and Folders (or Full Disk Access).",
-                config.location.display()
-            )
+            #[cfg(target_os = "macos")]
+            {
+                format!(
+                    "Permission denied reading '{}'.\n\
+                     Grant your terminal access in System Settings > Privacy & Security > Files and Folders (or Full Disk Access).",
+                    config.location.display()
+                )
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                format!("Permission denied reading '{}': {err}", config.location.display())
+            }
         } else {
             format!(
                 "Failed to read screenshot directory '{}': {err}",
@@ -309,7 +355,7 @@ where
             &file_name,
             &path,
             config.custom_name.as_deref(),
-            cfg!(target_os = "windows"),
+            cfg!(any(target_os = "windows", target_os = "linux")),
             &xattr_check,
         );
         if !is_screenshot {
@@ -439,9 +485,34 @@ try {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn trash_files(paths: &[PathBuf]) -> Result<(), String> {
+    if paths.is_empty() {
+        return Ok(());
+    }
+
+    let output = Command::new("gio")
+        .arg("trash")
+        .args(paths)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("Failed to run 'gio trash': {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return if detail.is_empty() {
+            Err(format!("gio trash exited with status {}", output.status))
+        } else {
+            Err(format!("Failed to move screenshots to Trash: {detail}"))
+        };
+    }
+
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn trash_files(_paths: &[PathBuf]) -> Result<(), String> {
-    Err("Moving screenshots to Trash is supported only on macOS and Windows.".to_string())
+    Err("Moving screenshots to Trash is supported only on macOS, Windows, and Linux.".to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -518,9 +589,67 @@ try {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn copy_to_pasteboard(text: &str) -> Result<(), String> {
+    let commands: &[(&str, &[&str])] = &[
+        ("wl-copy", &[]),
+        ("xclip", &["-selection", "clipboard"]),
+        ("xsel", &["--clipboard", "--input"]),
+        ("clip.exe", &[]),
+    ];
+    let mut failures = Vec::new();
+
+    for (program, args) in commands {
+        let mut child = match Command::new(program)
+            .args(*args)
+            .stdin(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        {
+            Ok(child) => child,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => continue,
+            Err(err) => {
+                failures.push(format!("{program}: {err}"));
+                continue;
+            }
+        };
+
+        if let Some(mut stdin) = child.stdin.take() {
+            if let Err(err) = stdin.write_all(text.as_bytes()) {
+                let _ = child.kill();
+                let _ = child.wait();
+                failures.push(format!("{program}: failed to write clipboard text: {err}"));
+                continue;
+            }
+        }
+
+        let output = child
+            .wait_with_output()
+            .map_err(|err| format!("Failed waiting for {program}: {err}"))?;
+        if output.status.success() {
+            return Ok(());
+        }
+        let detail = String::from_utf8_lossy(&output.stderr);
+        failures.push(if detail.trim().is_empty() {
+            format!("{program} exited with status {}", output.status)
+        } else {
+            format!("{program}: {}", detail.trim())
+        });
+    }
+
+    if failures.is_empty() {
+        Err("Clipboard support requires wl-copy, xclip, xsel, or clip.exe.".to_string())
+    } else {
+        Err(format!(
+            "Could not copy to the clipboard: {}",
+            failures.join("; ")
+        ))
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn copy_to_pasteboard(_text: &str) -> Result<(), String> {
-    Err("Clipboard support is available only on macOS and Windows.".to_string())
+    Err("Clipboard support is available only on macOS, Windows, and Linux.".to_string())
 }
 
 #[cfg(target_os = "macos")]
@@ -567,9 +696,28 @@ try {
     Ok(())
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn open_in_preview(path: &Path) -> Result<(), String> {
+    let output = Command::new("xdg-open")
+        .arg(path)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("Failed to run xdg-open: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        let detail = detail.trim();
+        return if detail.is_empty() {
+            Err(format!("xdg-open exited with status {}", output.status))
+        } else {
+            Err(format!("Failed to open '{}': {detail}", path.display()))
+        };
+    }
+    Ok(())
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn open_in_preview(_path: &Path) -> Result<(), String> {
-    Err("Opening screenshots is supported only on macOS and Windows.".to_string())
+    Err("Opening screenshots is supported only on macOS, Windows, and Linux.".to_string())
 }
 
 #[cfg(target_os = "windows")]
@@ -651,7 +799,7 @@ fn format_quoted_csv(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(target_os = "linux", target_os = "windows", test))]
 fn parse_selection_indices(input: &str, item_count: usize) -> Result<Vec<usize>, String> {
     let mut indices = Vec::new();
     for part in input.split(',') {
@@ -1534,9 +1682,107 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
     }
 }
 
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
+#[cfg(target_os = "linux")]
+fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
+    use std::io::BufRead;
+
+    let mut items = find_screenshots(config, has_screenshot_xattr)?;
+    if items.is_empty() {
+        eprintln!(
+            "No screenshot files found in '{}'.",
+            config.location.display()
+        );
+        return Ok(1);
+    }
+
+    let stdin = io::stdin();
+    let mut input = stdin.lock();
+    loop {
+        eprintln!("\nScreenshots in {}:", config.location.display());
+        for (index, path) in items.iter().enumerate() {
+            eprintln!("  {}. {}", index + 1, display_name(path));
+        }
+        eprint!("Enter number(s) to copy, 'v N' to open, 'd N[,N]' to trash, or 'q' to quit: ");
+        io::stderr()
+            .flush()
+            .map_err(|err| format!("Failed to write interactive prompt: {err}"))?;
+
+        let mut line = String::new();
+        if input
+            .read_line(&mut line)
+            .map_err(|err| format!("Failed to read interactive input: {err}"))?
+            == 0
+        {
+            return Ok(130);
+        }
+
+        let line = line.trim();
+        if line.eq_ignore_ascii_case("q") {
+            return Ok(130);
+        }
+
+        let (command, selection) = line
+            .split_once(char::is_whitespace)
+            .map(|(command, selection)| (command, selection.trim()))
+            .unwrap_or(("", line));
+        if command.eq_ignore_ascii_case("v") || command.eq_ignore_ascii_case("d") {
+            let indices = match parse_selection_indices(selection, items.len()) {
+                Ok(indices) => indices,
+                Err(err) => {
+                    eprintln!("{err}");
+                    continue;
+                }
+            };
+            let targets: Vec<PathBuf> = indices
+                .into_iter()
+                .map(|index| items[index].clone())
+                .collect();
+
+            if command.eq_ignore_ascii_case("v") {
+                if targets.len() != 1 {
+                    eprintln!("Choose one screenshot to open.");
+                } else if let Err(err) = open_in_preview(&targets[0]) {
+                    eprintln!("{err}");
+                }
+            } else {
+                trash_files(&targets)?;
+                items = find_screenshots(config, has_screenshot_xattr)?;
+                if items.is_empty() {
+                    eprintln!(
+                        "No screenshot files left in '{}'.",
+                        config.location.display()
+                    );
+                    return Ok(0);
+                }
+            }
+            continue;
+        }
+
+        let indices = if line.is_empty() {
+            vec![0]
+        } else {
+            match parse_selection_indices(line, items.len()) {
+                Ok(indices) => indices,
+                Err(err) => {
+                    eprintln!("{err}");
+                    continue;
+                }
+            }
+        };
+        let targets: Vec<PathBuf> = indices
+            .into_iter()
+            .map(|index| items[index].clone())
+            .collect();
+        let formatted = format_quoted_csv(&targets);
+        copy_to_pasteboard(&formatted)?;
+        println!("{formatted}");
+        return Ok(0);
+    }
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
 fn run_interactive(_config: &ScreencaptureConfig) -> Result<i32, String> {
-    Err("Interactive mode is supported only on macOS and Windows.".to_string())
+    Err("Interactive mode is supported only on macOS, Windows, and Linux.".to_string())
 }
 
 fn run() -> Result<i32, String> {
@@ -1848,6 +2094,23 @@ mod tests {
         );
     }
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn resolves_linux_screenshot_directory() {
+        let pictures = make_temp_dir("linux-pictures");
+        assert_eq!(linux_screenshot_directory(&pictures, None), pictures);
+        assert_eq!(
+            linux_screenshot_directory(&pictures, Some(PathBuf::from("custom shots"))),
+            PathBuf::from("custom shots")
+        );
+
+        let screenshots = pictures.join("Screenshots");
+        fs::create_dir(&screenshots).unwrap();
+        assert_eq!(linux_screenshot_directory(&pictures, None), screenshots);
+
+        fs::remove_dir_all(&pictures).unwrap();
+    }
+
     #[test]
     fn matches_names_and_extensions() {
         assert!(matches_screenshot_name(
@@ -1933,7 +2196,7 @@ mod tests {
         };
 
         let all = find_screenshots(&config, |_| false).unwrap();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert_eq!(
             all,
             vec![
@@ -1942,7 +2205,7 @@ mod tests {
                 fs::canonicalize(&older).unwrap(),
             ]
         );
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         assert_eq!(
             all,
             vec![
@@ -1951,9 +2214,9 @@ mod tests {
             ]
         );
         let found = find_latest_screenshot(&config, |_| false).unwrap();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert_eq!(found, fs::canonicalize(&unrelated).unwrap());
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         assert_eq!(found, fs::canonicalize(&newer).unwrap());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -1976,13 +2239,13 @@ mod tests {
             custom_type: None,
         };
         let found = find_screenshots(&config, |_| false).unwrap();
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert_eq!(found.len(), 3);
-        #[cfg(not(target_os = "windows"))]
+        #[cfg(target_os = "macos")]
         assert_eq!(found.len(), 2);
         assert!(found.contains(&fs::canonicalize(numbered).unwrap()));
         assert!(found.contains(&fs::canonicalize(underscored).unwrap()));
-        #[cfg(target_os = "windows")]
+        #[cfg(any(target_os = "windows", target_os = "linux"))]
         assert!(found.contains(&fs::canonicalize(unrelated).unwrap()));
 
         fs::remove_dir_all(&dir).unwrap();
@@ -2014,9 +2277,9 @@ mod tests {
         ));
     }
 
-    #[cfg(target_os = "windows")]
+    #[cfg(any(target_os = "windows", target_os = "linux"))]
     #[test]
-    fn detects_renamed_images_in_windows_screenshot_directory() {
+    fn detects_renamed_images_in_permissive_screenshot_directory() {
         let dir = make_temp_dir("windows-renamed");
         let renamed = dir.join("renamed.png");
         fs::write(&renamed, b"image").unwrap();

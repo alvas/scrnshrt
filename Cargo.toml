@@ -2,7 +2,7 @@
 name = "scrnshrt"
 version = "0.1.0"
 edition = "2021"
-description = "Find, copy, open, and manage screenshots on macOS and Windows"
+description = "Find, copy, open, and manage screenshots on macOS, Windows, and Linux"
 license = "MIT"
 
 [[bin]]

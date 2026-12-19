@@ -1,6 +1,6 @@
 # scrnshrt
 
-A fast, zero-dependency Rust command-line utility for finding, copying, opening, picking, and cleaning up screenshots on macOS and Windows.
+A fast, zero-dependency Rust command-line utility for finding, copying, opening, picking, and cleaning up screenshots on macOS, Windows, and Linux.
 
 `scrnshrt` also makes it easy to include screenshots in coding-agent conversations: copy a screenshot path and paste it into Claude Code, Codex, GitHub Copilot, Antigravity, or your shell workflow. Interactive mode lets you choose one or more screenshots first.
 
@@ -8,21 +8,23 @@ A fast, zero-dependency Rust command-line utility for finding, copying, opening,
 
 ## Features
 
-- **Zero external dependencies** — uses the Rust standard library, macOS system utilities, and Windows PowerShell.
+- **Zero Rust dependencies** — uses the Rust standard library and native desktop utilities.
 - **macOS detection** — respects `com.apple.screencapture` settings and recognizes screenshot metadata, including localized or renamed files.
 - **Windows detection** — defaults to `%USERPROFILE%\OneDrive\Pictures\Screenshots`; set `SCRNSHRT_DIR` to use another folder.
+- **Linux detection** — uses the XDG Pictures directory, preferring its `Screenshots` subdirectory when present; set `SCRNSHRT_DIR` to use another folder.
 - **Clipboard and pipelines** — copies the selected absolute path or paths to the clipboard and prints them to `stdout`, making them easy to paste into an agent prompt or pass to another command.
-- **Interactive picker (`-i`)** — offers a Vim-style multi-select picker on macOS and a numbered console picker on Windows; both can open or remove screenshots.
-- **Safe deletion** — moves files to the macOS Trash or Windows Recycle Bin instead of permanently deleting them.
+- **Interactive picker (`-i`)** — offers a Vim-style multi-select picker on macOS and a numbered console picker on Windows and Linux; all can open or remove screenshots.
+- **Safe deletion** — moves files to the macOS Trash, Windows Recycle Bin, or Linux Trash instead of permanently deleting them.
 
 ---
 
 ## Requirements
 
-- **macOS** or **Windows 10+**
+- **macOS**, **Windows 10+**, or **Linux**
 - **Rust toolchain** (edition 2021) to build from source
 - On macOS, terminal permission to access your screenshot folder (by default `~/Desktop`) under **System Settings → Privacy & Security → Files and Folders** (or **Full Disk Access**)
 - On Windows, PowerShell for clipboard, open, and Recycle Bin operations (included with Windows)
+- On Linux, `gio` for Trash operations and `xdg-open` for opening screenshots; clipboard copying uses `wl-copy`, `xclip`, `xsel`, or (under WSL) `clip.exe`
 
 ---
 
@@ -45,6 +47,12 @@ ln -s "$(pwd)/target/release/scrnshrt" ~/.cargo/bin/scrnshrt
 On Windows, install it with Cargo:
 
 ```powershell
+cargo install --path .
+```
+
+On Linux, install it with Cargo (the binary is placed in `~/.cargo/bin`):
+
+```sh
 cargo install --path .
 ```
 
@@ -102,7 +110,7 @@ scrnshrt -d
 
 ## Interactive Mode (`-i` / `--interactive`)
 
-On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buffer. On Windows, it uses `fzf` for a full-screen fuzzy picker when `fzf` is installed; otherwise, it falls back to the numbered console picker. In both modes, only the final selected path or paths are written to `stdout`, so the command can be used in pipelines.
+On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buffer. On Windows, it uses `fzf` for a full-screen fuzzy picker when `fzf` is installed; otherwise, it falls back to the numbered console picker. Windows and Linux numbered pickers can open or move selected screenshots to Trash. In all modes, only the final selected path or paths are written to `stdout`, so the command can be used in pipelines.
 
 ### macOS Keybindings
 
@@ -160,6 +168,8 @@ On macOS, `scrnshrt` reads `com.apple.screencapture` via `/usr/bin/defaults`:
 Any non-hidden file with a supported extension is treated as a screenshot if its name matches one of the prefixes or it carries the `com.apple.metadata:kMDItemIsScreenCapture` extended attribute. Renamed screenshots remain detectable when that metadata is preserved. Results are sorted newest first by modification time (falling back to creation time, then filename).
 
 On Windows, the default directory is `%USERPROFILE%\OneDrive\Pictures\Screenshots`. Any non-hidden file with a supported extension in that directory is included, so renaming it does not hide it. Set `SCRNSHRT_DIR` if Windows saves screenshots in another location.
+
+On Linux, the default directory is the XDG Pictures directory (from `xdg-user-dir PICTURES`, or `~/Pictures` as a fallback). If that location contains a `Screenshots` subdirectory, it is used instead. Any non-hidden file with a supported extension in the selected directory is included, so renaming it does not hide it. Set `SCRNSHRT_DIR` to use another location.
 
 ---
 
