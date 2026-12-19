@@ -160,3 +160,7 @@ cargo build --release
 └── src
     └── main.rs   # CLI parsing, screenshot discovery, macOS integrations, and interactive TUI
 ```
+
+## License
+
+This project is licensed under the [MIT License](LICENSE).
