@@ -1,0 +1,9 @@
+[package]
+name = "scrnshrt"
+version = "0.1.0"
+edition = "2021"
+description = "Copy the latest macOS screenshot path to the pasteboard or open it in Preview for markup"
+
+[[bin]]
+name = "scrnshrt"
+path = "src/main.rs"

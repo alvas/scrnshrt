@@ -1,0 +1,1376 @@
+use std::env;
+use std::ffi::OsStr;
+use std::fs;
+use std::io::{self, Write};
+use std::path::{Path, PathBuf};
+use std::process::{Command, Stdio};
+use std::time::SystemTime;
+
+const DEFAULT_EXTENSIONS: &[&str] = &[
+    "png", "jpg", "jpeg", "tiff", "tif", "heic", "pdf", "gif", "bmp",
+];
+const DEFAULT_PREFIXES: &[&str] = &["Screenshot ", "Screen Shot "];
+const SCREENSHOT_XATTR: &str = "com.apple.metadata:kMDItemIsScreenCapture";
+
+#[derive(Debug, PartialEq, Eq)]
+struct CliOptions {
+    open: bool,
+    clean: bool,
+    print_dir: bool,
+    interactive: bool,
+    show_help: bool,
+    show_version: bool,
+}
+
+#[derive(Debug, Clone)]
+struct ScreencaptureConfig {
+    location: PathBuf,
+    custom_name: Option<String>,
+    custom_type: Option<String>,
+}
+
+#[derive(Debug)]
+struct Candidate {
+    path: PathBuf,
+    timestamp: SystemTime,
+    file_name: String,
+}
+
+fn parse_args<I, S>(args: I) -> Result<CliOptions, String>
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<str>,
+{
+    let mut opts = CliOptions {
+        open: false,
+        clean: false,
+        print_dir: false,
+        interactive: false,
+        show_help: false,
+        show_version: false,
+    };
+
+    for arg in args {
+        match arg.as_ref() {
+            "-o" | "--open" => opts.open = true,
+            "-c" | "--clean" => opts.clean = true,
+            "-d" | "--dir" => opts.print_dir = true,
+            "-i" | "--interactive" => opts.interactive = true,
+            "-h" | "--help" => opts.show_help = true,
+            "-V" | "--version" => opts.show_version = true,
+            other => {
+                return Err(format!(
+                    "Unknown option: {other}\nTry 'scrnshrt --help' for usage."
+                ));
+            }
+        }
+    }
+
+    let action_count =
+        opts.open as u8 + opts.clean as u8 + opts.print_dir as u8 + opts.interactive as u8;
+    if action_count > 1 {
+        return Err(
+            "Options '-o'/'--open', '-c'/'--clean', '-d'/'--dir', and '-i'/'--interactive' cannot be combined."
+                .to_string(),
+        );
+    }
+
+    Ok(opts)
+}
+
+fn print_help() {
+    println!(
+        "\
+scrnshrt {}
+Find the latest macOS screenshot, copy its absolute path to the pasteboard,
+and optionally open it in Preview for markup.
+
+USAGE:
+    scrnshrt [OPTIONS]
+
+OPTIONS:
+    -o, --open          Open the latest screenshot in Preview for markup
+    -i, --interactive   Interactively pick, view, or trash screenshots (fzf-style)
+    -c, --clean         Move all existing screenshot files to the Trash
+    -d, --dir           Print the screenshot folder path
+    -h, --help          Print this help message
+    -V, --version       Print version information",
+        env!("CARGO_PKG_VERSION")
+    );
+}
+
+fn read_default_key(key: &str) -> Option<String> {
+    let output = Command::new("/usr/bin/defaults")
+        .args(["read", "com.apple.screencapture", key])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+
+    if !output.status.success() {
+        return None;
+    }
+
+    let raw = String::from_utf8(output.stdout).ok()?;
+    let trimmed = raw.trim_end_matches(&['\n', '\r'][..]);
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_string())
+    }
+}
+
+fn expand_tilde(raw: &str, home: Option<&Path>) -> PathBuf {
+    if raw == "~" {
+        if let Some(h) = home {
+            return h.to_path_buf();
+        }
+    } else if let Some(rest) = raw.strip_prefix("~/") {
+        if let Some(h) = home {
+            return h.join(rest);
+        }
+    }
+    PathBuf::from(raw)
+}
+
+fn load_config() -> Result<ScreencaptureConfig, String> {
+    let home = env::var_os("HOME").map(PathBuf::from);
+    let location = match read_default_key("location") {
+        Some(raw) => expand_tilde(&raw, home.as_deref()),
+        None => home
+            .ok_or_else(|| "Could not determine HOME directory to locate Desktop.".to_string())?
+            .join("Desktop"),
+    };
+
+    let custom_name = read_default_key("name");
+    let custom_type = read_default_key("type").map(|t| {
+        t.trim_start_matches('.')
+            .to_ascii_lowercase()
+    });
+
+    Ok(ScreencaptureConfig {
+        location,
+        custom_name,
+        custom_type,
+    })
+}
+
+fn has_supported_extension(path: &Path, custom_type: Option<&str>) -> bool {
+    let Some(ext) = path.extension().and_then(OsStr::to_str) else {
+        return false;
+    };
+    let lower = ext.to_ascii_lowercase();
+    if let Some(ct) = custom_type {
+        if !ct.is_empty() && lower == ct {
+            return true;
+        }
+    }
+    DEFAULT_EXTENSIONS.contains(&lower.as_str())
+}
+
+fn matches_screenshot_name(file_name: &str, custom_name: Option<&str>) -> bool {
+    if let Some(prefix) = custom_name {
+        if !prefix.is_empty() && file_name.starts_with(prefix) {
+            return true;
+        }
+    }
+    DEFAULT_PREFIXES
+        .iter()
+        .any(|prefix| file_name.starts_with(prefix))
+}
+
+#[cfg(target_os = "macos")]
+fn has_screenshot_xattr(path: &Path) -> bool {
+    use std::ffi::{c_char, c_int, c_void, CString};
+    use std::os::unix::ffi::OsStrExt;
+    use std::ptr;
+
+    extern "C" {
+        fn getxattr(
+            path: *const c_char,
+            name: *const c_char,
+            value: *mut c_void,
+            size: usize,
+            position: u32,
+            options: c_int,
+        ) -> isize;
+    }
+
+    let Ok(c_path) = CString::new(path.as_os_str().as_bytes()) else {
+        return false;
+    };
+    let Ok(c_name) = CString::new(SCREENSHOT_XATTR) else {
+        return false;
+    };
+
+    // Query attribute size without allocating a buffer.
+    let size = unsafe { getxattr(c_path.as_ptr(), c_name.as_ptr(), ptr::null_mut(), 0, 0, 0) };
+    size > 0
+}
+
+#[cfg(not(target_os = "macos"))]
+fn has_screenshot_xattr(_path: &Path) -> bool {
+    false
+}
+
+fn find_screenshots<F>(
+    config: &ScreencaptureConfig,
+    xattr_check: F,
+) -> Result<Vec<PathBuf>, String>
+where
+    F: Fn(&Path) -> bool,
+{
+    let entries = fs::read_dir(&config.location).map_err(|err| {
+        if err.kind() == io::ErrorKind::PermissionDenied {
+            format!(
+                "Permission denied reading '{}'.\n\
+                 Grant your terminal access in System Settings > Privacy & Security > Files and Folders (or Full Disk Access).",
+                config.location.display()
+            )
+        } else {
+            format!(
+                "Failed to read screenshot directory '{}': {err}",
+                config.location.display()
+            )
+        }
+    })?;
+
+    let mut matches: Vec<Candidate> = Vec::new();
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let file_name = match entry.file_name().into_string() {
+            Ok(name) => name,
+            Err(_) => continue,
+        };
+
+        if file_name.starts_with('.') {
+            continue;
+        }
+
+        let Ok(metadata) = entry.metadata() else {
+            continue;
+        };
+        if !metadata.is_file() {
+            continue;
+        }
+
+        if !has_supported_extension(&path, config.custom_type.as_deref()) {
+            continue;
+        }
+
+        let is_screenshot =
+            matches_screenshot_name(&file_name, config.custom_name.as_deref()) || xattr_check(&path);
+        if !is_screenshot {
+            continue;
+        }
+
+        let timestamp = metadata
+            .modified()
+            .or_else(|_| metadata.created())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+
+        matches.push(Candidate {
+            path,
+            timestamp,
+            file_name,
+        });
+    }
+
+    matches.sort_by(|a, b| (b.timestamp, &b.file_name).cmp(&(a.timestamp, &a.file_name)));
+
+    Ok(matches
+        .into_iter()
+        .map(|c| fs::canonicalize(&c.path).unwrap_or(c.path))
+        .collect())
+}
+
+fn find_latest_screenshot<F>(
+    config: &ScreencaptureConfig,
+    xattr_check: F,
+) -> Result<PathBuf, String>
+where
+    F: Fn(&Path) -> bool,
+{
+    find_screenshots(config, xattr_check)?
+        .into_iter()
+        .next()
+        .ok_or_else(|| {
+            format!(
+                "No screenshot files found in '{}'.",
+                config.location.display()
+            )
+        })
+}
+
+fn trash_files(paths: &[PathBuf]) -> Result<(), String> {
+    for chunk in paths.chunks(200) {
+        let output = Command::new("/usr/bin/trash")
+            .arg("-s")
+            .args(chunk)
+            .stderr(Stdio::piped())
+            .output()
+            .map_err(|err| format!("Failed to run /usr/bin/trash: {err}"))?;
+
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            let detail = stderr.trim();
+            return if detail.is_empty() {
+                Err(format!("trash exited with status {}", output.status))
+            } else {
+                Err(format!("Failed to move screenshots to Trash: {detail}"))
+            };
+        }
+    }
+
+    Ok(())
+}
+
+fn copy_to_pasteboard(text: &str) -> Result<(), String> {
+    let mut cmd = Command::new("/usr/bin/pbcopy");
+    cmd.stdin(Stdio::piped()).stderr(Stdio::piped());
+
+    // Ensure macOS pbcopy preserves UTF-8 characters such as U+202F (narrow no-break space).
+    if env::var_os("LC_ALL").is_none() && env::var_os("LC_CTYPE").is_none() {
+        cmd.env("LC_CTYPE", "UTF-8");
+    }
+
+    let mut child = cmd
+        .spawn()
+        .map_err(|err| format!("Failed to start pbcopy: {err}"))?;
+
+    if let Some(mut stdin) = child.stdin.take() {
+        stdin
+            .write_all(text.as_bytes())
+            .map_err(|err| format!("Failed to write to pbcopy: {err}"))?;
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("Failed waiting for pbcopy: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return if detail.is_empty() {
+            Err(format!("pbcopy exited with status {}", output.status))
+        } else {
+            Err(format!("pbcopy failed: {detail}"))
+        };
+    }
+
+    Ok(())
+}
+
+fn open_in_preview(path: &Path) -> Result<(), String> {
+    let output = Command::new("/usr/bin/open")
+        .args(["-a", "Preview"])
+        .arg(path)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("Failed to launch Preview: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return if detail.is_empty() {
+            Err(format!("open exited with status {}", output.status))
+        } else {
+            Err(format!("Failed to open '{}': {detail}", path.display()))
+        };
+    }
+
+    Ok(())
+}
+
+fn format_quoted_csv(paths: &[PathBuf]) -> String {
+    paths
+        .iter()
+        .map(|p| {
+            let s = p.to_string_lossy();
+            let escaped = s.replace('\\', "\\\\").replace('"', "\\\"");
+            format!("\"{escaped}\"")
+        })
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Key {
+    Up,
+    Down,
+    PageUp,
+    PageDown,
+    Home,
+    End,
+    Char(char),
+    Ctrl(char),
+    Enter,
+    Esc,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum InteractiveAction {
+    None,
+    Confirm(Vec<PathBuf>),
+    Delete(Vec<PathBuf>),
+    View(PathBuf),
+    Cancel,
+}
+
+#[derive(Debug)]
+struct InteractiveState {
+    items: Vec<PathBuf>,
+    cursor: usize,
+    scroll: usize,
+    selected: Vec<PathBuf>,
+    pending_g: bool,
+    status: Option<String>,
+}
+
+impl InteractiveState {
+    fn new(items: Vec<PathBuf>) -> Self {
+        Self {
+            items,
+            cursor: 0,
+            scroll: 0,
+            selected: Vec::new(),
+            pending_g: false,
+            status: None,
+        }
+    }
+
+    fn is_selected(&self, path: &Path) -> bool {
+        self.selected.iter().any(|p| p == path)
+    }
+
+    fn move_cursor(&mut self, delta: isize) {
+        if self.items.is_empty() {
+            self.cursor = 0;
+            return;
+        }
+        let max_idx = (self.items.len() - 1) as isize;
+        let next = (self.cursor as isize + delta).clamp(0, max_idx);
+        self.cursor = next as usize;
+    }
+
+    fn ensure_visible(&mut self, list_height: usize) {
+        let height = list_height.max(1);
+        if self.items.is_empty() {
+            self.cursor = 0;
+            self.scroll = 0;
+            return;
+        }
+        if self.cursor >= self.items.len() {
+            self.cursor = self.items.len() - 1;
+        }
+        if self.cursor < self.scroll {
+            self.scroll = self.cursor;
+        } else if self.cursor >= self.scroll + height {
+            self.scroll = self.cursor + 1 - height;
+        }
+        let max_scroll = self.items.len().saturating_sub(height);
+        if self.scroll > max_scroll {
+            self.scroll = max_scroll;
+        }
+    }
+
+    fn toggle_current(&mut self) {
+        let Some(current) = self.items.get(self.cursor).cloned() else {
+            return;
+        };
+        if let Some(pos) = self.selected.iter().position(|p| p == &current) {
+            self.selected.remove(pos);
+        } else {
+            self.selected.push(current);
+        }
+        self.move_cursor(1);
+    }
+
+    fn action_targets(&self) -> Vec<PathBuf> {
+        if !self.selected.is_empty() {
+            self.selected.clone()
+        } else if let Some(current) = self.items.get(self.cursor) {
+            vec![current.clone()]
+        } else {
+            Vec::new()
+        }
+    }
+
+    fn view_target(&self) -> Option<PathBuf> {
+        self.selected
+            .last()
+            .cloned()
+            .or_else(|| self.items.get(self.cursor).cloned())
+    }
+
+    fn remove_paths(&mut self, removed: &[PathBuf]) {
+        self.items.retain(|p| !removed.iter().any(|r| r == p));
+        self.selected.retain(|p| !removed.iter().any(|r| r == p));
+        if self.items.is_empty() {
+            self.cursor = 0;
+            self.scroll = 0;
+        } else if self.cursor >= self.items.len() {
+            self.cursor = self.items.len() - 1;
+        }
+    }
+
+    fn handle_key(&mut self, key: Key, list_height: usize) -> InteractiveAction {
+        let half_page = (list_height / 2).max(1) as isize;
+        let was_pending_g = self.pending_g;
+        self.pending_g = false;
+
+        let action = match key {
+            Key::Up | Key::Char('k') | Key::Ctrl('p') => {
+                self.move_cursor(-1);
+                InteractiveAction::None
+            }
+            Key::Down | Key::Char('j') | Key::Ctrl('n') => {
+                self.move_cursor(1);
+                InteractiveAction::None
+            }
+            Key::PageUp | Key::Ctrl('u') => {
+                self.move_cursor(-half_page);
+                InteractiveAction::None
+            }
+            Key::PageDown | Key::Ctrl('d') => {
+                self.move_cursor(half_page);
+                InteractiveAction::None
+            }
+            Key::Home => {
+                self.cursor = 0;
+                InteractiveAction::None
+            }
+            Key::End | Key::Char('G') => {
+                if !self.items.is_empty() {
+                    self.cursor = self.items.len() - 1;
+                }
+                InteractiveAction::None
+            }
+            Key::Char('g') => {
+                if was_pending_g {
+                    self.cursor = 0;
+                } else {
+                    self.pending_g = true;
+                }
+                InteractiveAction::None
+            }
+            Key::Char(' ') => {
+                self.toggle_current();
+                InteractiveAction::None
+            }
+            Key::Char('v') => match self.view_target() {
+                Some(path) => InteractiveAction::View(path),
+                None => InteractiveAction::None,
+            },
+            Key::Char('d') => {
+                let targets = self.action_targets();
+                if targets.is_empty() {
+                    InteractiveAction::None
+                } else {
+                    InteractiveAction::Delete(targets)
+                }
+            }
+            Key::Enter => {
+                let targets = self.action_targets();
+                if targets.is_empty() {
+                    InteractiveAction::Cancel
+                } else {
+                    InteractiveAction::Confirm(targets)
+                }
+            }
+            Key::Char('q') | Key::Esc | Key::Ctrl('c') => InteractiveAction::Cancel,
+            _ => InteractiveAction::None,
+        };
+
+        self.ensure_visible(list_height);
+        action
+    }
+}
+
+fn display_name(path: &Path) -> String {
+    path.file_name()
+        .and_then(OsStr::to_str)
+        .unwrap_or_else(|| path.to_str().unwrap_or(""))
+        .to_string()
+}
+
+fn truncate_to_chars(s: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return String::new();
+    }
+    let count = s.chars().count();
+    if count <= max_chars {
+        return s.to_string();
+    }
+    if max_chars == 1 {
+        return "…".to_string();
+    }
+    let mut out: String = s.chars().take(max_chars - 1).collect();
+    out.push('…');
+    out
+}
+
+#[cfg(target_os = "macos")]
+mod tty {
+    use std::ffi::{c_int, c_short, c_uint, c_ushort};
+    use std::fs::{File, OpenOptions};
+    use std::io::{self, Read, Write};
+    use std::os::unix::io::AsRawFd;
+
+    use super::{display_name, truncate_to_chars, InteractiveState, Key};
+
+    const TCSAFLUSH: c_int = 2;
+    const ECHO: usize = 0x8;
+    const ICANON: usize = 0x100;
+    const ISIG: usize = 0x80;
+    const IEXTEN: usize = 0x400;
+    const IXON: usize = 0x200;
+    const ICRNL: usize = 0x100;
+    const BRKINT: usize = 0x2;
+    const INPCK: usize = 0x10;
+    const ISTRIP: usize = 0x20;
+    const OPOST: usize = 0x1;
+    const VMIN: usize = 16;
+    const VTIME: usize = 17;
+    const TIOCGWINSZ: usize = 0x4008_7468;
+    const POLLIN: c_short = 0x0001;
+
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    struct Termios {
+        c_iflag: usize,
+        c_oflag: usize,
+        c_cflag: usize,
+        c_lflag: usize,
+        c_cc: [u8; 20],
+        c_ispeed: usize,
+        c_ospeed: usize,
+    }
+
+    #[repr(C)]
+    #[derive(Clone, Copy, Default)]
+    struct Winsize {
+        ws_row: c_ushort,
+        ws_col: c_ushort,
+        ws_xpixel: c_ushort,
+        ws_ypixel: c_ushort,
+    }
+
+    #[repr(C)]
+    struct PollFd {
+        fd: c_int,
+        events: c_short,
+        revents: c_short,
+    }
+
+    extern "C" {
+        fn tcgetattr(fd: c_int, termios_p: *mut Termios) -> c_int;
+        fn tcsetattr(fd: c_int, optional_actions: c_int, termios_p: *const Termios) -> c_int;
+        fn ioctl(fd: c_int, request: usize, ...) -> c_int;
+        fn poll(fds: *mut PollFd, nfds: c_uint, timeout: c_int) -> c_int;
+    }
+
+    pub struct Tty {
+        reader: File,
+        writer: File,
+        original: Termios,
+    }
+
+    impl Tty {
+        pub fn open() -> Result<Self, String> {
+            let reader = OpenOptions::new()
+                .read(true)
+                .open("/dev/tty")
+                .map_err(|err| format!("Interactive mode requires a terminal (/dev/tty): {err}"))?;
+            let mut writer = OpenOptions::new()
+                .write(true)
+                .open("/dev/tty")
+                .map_err(|err| format!("Interactive mode requires a terminal (/dev/tty): {err}"))?;
+
+            let fd = reader.as_raw_fd();
+            let mut original = Termios {
+                c_iflag: 0,
+                c_oflag: 0,
+                c_cflag: 0,
+                c_lflag: 0,
+                c_cc: [0; 20],
+                c_ispeed: 0,
+                c_ospeed: 0,
+            };
+
+            if unsafe { tcgetattr(fd, &mut original) } != 0 {
+                return Err(format!(
+                    "Failed to read terminal attributes: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let mut raw = original;
+            raw.c_iflag &= !(IXON | ICRNL | BRKINT | INPCK | ISTRIP);
+            raw.c_oflag &= !OPOST;
+            raw.c_lflag &= !(ECHO | ICANON | ISIG | IEXTEN);
+            raw.c_cc[VMIN] = 1;
+            raw.c_cc[VTIME] = 0;
+
+            if unsafe { tcsetattr(fd, TCSAFLUSH, &raw) } != 0 {
+                return Err(format!(
+                    "Failed to enable raw terminal mode: {}",
+                    io::Error::last_os_error()
+                ));
+            }
+
+            let _ = writer.write_all(b"\x1b[?1049h\x1b[?25l");
+            let _ = writer.flush();
+
+            Ok(Self {
+                reader,
+                writer,
+                original,
+            })
+        }
+
+        pub fn size(&self) -> (usize, usize) {
+            let mut ws = Winsize::default();
+            let rc = unsafe { ioctl(self.writer.as_raw_fd(), TIOCGWINSZ, &mut ws) };
+            if rc == 0 && ws.ws_row > 0 && ws.ws_col > 0 {
+                (ws.ws_row as usize, ws.ws_col as usize)
+            } else {
+                (24, 80)
+            }
+        }
+
+        fn wait_readable(&self, timeout_ms: c_int) -> bool {
+            let mut pfd = PollFd {
+                fd: self.reader.as_raw_fd(),
+                events: POLLIN,
+                revents: 0,
+            };
+            unsafe { poll(&mut pfd, 1, timeout_ms) > 0 }
+        }
+
+        fn read_byte(&mut self) -> io::Result<Option<u8>> {
+            let mut b = [0u8; 1];
+            match self.reader.read(&mut b) {
+                Ok(0) => Ok(None),
+                Ok(_) => Ok(Some(b[0])),
+                Err(err) => Err(err),
+            }
+        }
+
+        fn read_byte_timeout(&mut self, timeout_ms: c_int) -> io::Result<Option<u8>> {
+            if !self.wait_readable(timeout_ms) {
+                return Ok(None);
+            }
+            self.read_byte()
+        }
+
+        pub fn read_key(&mut self) -> io::Result<Key> {
+            let Some(b) = self.read_byte()? else {
+                return Ok(Key::Esc);
+            };
+
+            match b {
+                b'\r' | b'\n' => Ok(Key::Enter),
+                0x1b => {
+                    let Some(next) = self.read_byte_timeout(25)? else {
+                        return Ok(Key::Esc);
+                    };
+                    if next == b'[' || next == b'O' {
+                        let Some(code) = self.read_byte_timeout(25)? else {
+                            return Ok(Key::Esc);
+                        };
+                        match code {
+                            b'A' => Ok(Key::Up),
+                            b'B' => Ok(Key::Down),
+                            b'H' => Ok(Key::Home),
+                            b'F' => Ok(Key::End),
+                            b'1'..=b'9' => {
+                                let mut seq = vec![code];
+                                while let Some(ch) = self.read_byte_timeout(25)? {
+                                    seq.push(ch);
+                                    if ch == b'~' || ch.is_ascii_alphabetic() {
+                                        break;
+                                    }
+                                }
+                                match seq.as_slice() {
+                                    b"1~" | b"7~" => Ok(Key::Home),
+                                    b"4~" | b"8~" => Ok(Key::End),
+                                    b"5~" => Ok(Key::PageUp),
+                                    b"6~" => Ok(Key::PageDown),
+                                    _ => Ok(Key::Esc),
+                                }
+                            }
+                            _ => Ok(Key::Esc),
+                        }
+                    } else {
+                        Ok(Key::Esc)
+                    }
+                }
+                1..=26 => {
+                    let ch = (b - 1 + b'a') as char;
+                    Ok(Key::Ctrl(ch))
+                }
+                0x20..=0x7e => Ok(Key::Char(b as char)),
+                _ => Ok(Key::Char(' ')),
+            }
+        }
+
+        pub fn render(&mut self, state: &mut InteractiveState, dir_display: &str) -> io::Result<()> {
+            let (rows, cols) = self.size();
+            let list_height = rows.saturating_sub(3).max(1);
+            state.ensure_visible(list_height);
+
+            let mut buf = String::with_capacity(2048);
+            buf.push_str("\x1b[H\x1b[2J");
+
+            let header = format!(
+                "scrnshrt -i  {}  ({} total, {} selected)",
+                dir_display,
+                state.items.len(),
+                state.selected.len()
+            );
+            buf.push_str("\x1b[1;36m");
+            buf.push_str(&truncate_to_chars(&header, cols));
+            buf.push_str("\x1b[0m\r\n");
+
+            let end = (state.scroll + list_height).min(state.items.len());
+            for row_offset in 0..list_height {
+                let idx = state.scroll + row_offset;
+                if idx < end {
+                    let path = &state.items[idx];
+                    let is_cursor = idx == state.cursor;
+                    let is_selected = state.is_selected(path);
+                    let is_last = state.selected.last().map(|p| p == path).unwrap_or(false);
+
+                    let name = truncate_to_chars(&display_name(path), cols.saturating_sub(6));
+                    let marker = if is_cursor { "> " } else { "  " };
+                    let check = if is_last && state.selected.len() > 1 {
+                        "[*] "
+                    } else if is_selected {
+                        "[x] "
+                    } else {
+                        "[ ] "
+                    };
+
+                    if is_cursor {
+                        buf.push_str("\x1b[1;36m");
+                        buf.push_str(marker);
+                        if is_selected {
+                            buf.push_str("\x1b[1;32m");
+                        }
+                        buf.push_str(check);
+                        buf.push_str("\x1b[0;1m");
+                        buf.push_str(&name);
+                        buf.push_str("\x1b[0m");
+                    } else {
+                        buf.push_str(marker);
+                        if is_selected {
+                            buf.push_str("\x1b[32m");
+                            buf.push_str(check);
+                            buf.push_str("\x1b[0m");
+                        } else {
+                            buf.push_str("\x1b[2m");
+                            buf.push_str(check);
+                            buf.push_str("\x1b[0m");
+                        }
+                        buf.push_str(&name);
+                    }
+                }
+                buf.push_str("\r\n");
+            }
+
+            let status_text = state.status.as_deref().unwrap_or("");
+            if !status_text.is_empty() {
+                buf.push_str("\x1b[33m");
+                buf.push_str(&truncate_to_chars(status_text, cols));
+                buf.push_str("\x1b[0m");
+            }
+            buf.push_str("\r\n");
+
+            let help = "j/k move · gg/G top/bottom · space select · v view · d trash · enter copy · q quit";
+            buf.push_str("\x1b[2m");
+            buf.push_str(&truncate_to_chars(help, cols));
+            buf.push_str("\x1b[0m");
+
+            self.writer.write_all(buf.as_bytes())?;
+            self.writer.flush()
+        }
+    }
+
+    impl Drop for Tty {
+        fn drop(&mut self) {
+            let _ = self.writer.write_all(b"\x1b[?25h\x1b[?1049l");
+            let _ = self.writer.flush();
+            let _ = unsafe { tcsetattr(self.reader.as_raw_fd(), TCSAFLUSH, &self.original) };
+        }
+    }
+}
+
+#[cfg(target_os = "macos")]
+fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
+    let screenshots = find_screenshots(config, has_screenshot_xattr)?;
+    if screenshots.is_empty() {
+        eprintln!(
+            "No screenshot files found in '{}'.",
+            config.location.display()
+        );
+        return Ok(1);
+    }
+
+    let dir_display = fs::canonicalize(&config.location)
+        .unwrap_or_else(|_| config.location.clone())
+        .display()
+        .to_string();
+
+    let mut state = InteractiveState::new(screenshots);
+    let mut terminal = tty::Tty::open()?;
+
+    let outcome = loop {
+        terminal
+            .render(&mut state, &dir_display)
+            .map_err(|err| format!("Failed to draw interactive UI: {err}"))?;
+
+        let (rows, _) = terminal.size();
+        let list_height = rows.saturating_sub(3).max(1);
+
+        let key = terminal
+            .read_key()
+            .map_err(|err| format!("Failed to read key input: {err}"))?;
+
+        match state.handle_key(key, list_height) {
+            InteractiveAction::None => {}
+            InteractiveAction::Cancel => break None,
+            InteractiveAction::Confirm(targets) => break Some(targets),
+            InteractiveAction::View(path) => match open_in_preview(&path) {
+                Ok(()) => {
+                    state.status = Some(format!("Opened: {}", display_name(&path)));
+                }
+                Err(err) => {
+                    state.status = Some(format!("Error: {err}"));
+                }
+            },
+            InteractiveAction::Delete(targets) => match trash_files(&targets) {
+                Ok(()) => {
+                    let count = targets.len();
+                    let noun = if count == 1 {
+                        "screenshot"
+                    } else {
+                        "screenshots"
+                    };
+                    state.remove_paths(&targets);
+                    if state.items.is_empty() {
+                        drop(terminal);
+                        eprintln!(
+                            "Moved {count} {noun} to Trash. No screenshot files left in '{}'.",
+                            config.location.display()
+                        );
+                        return Ok(0);
+                    }
+                    state.status = Some(format!("Moved {count} {noun} to Trash."));
+                }
+                Err(err) => {
+                    state.status = Some(format!("Error: {err}"));
+                }
+            },
+        }
+    };
+
+    drop(terminal);
+
+    match outcome {
+        Some(targets) => {
+            let formatted = format_quoted_csv(&targets);
+            copy_to_pasteboard(&formatted)?;
+            println!("{formatted}");
+            Ok(0)
+        }
+        None => Ok(130),
+    }
+}
+
+#[cfg(not(target_os = "macos"))]
+fn run_interactive(_config: &ScreencaptureConfig) -> Result<i32, String> {
+    Err("Interactive mode is currently supported only on macOS.".to_string())
+}
+
+fn run() -> Result<i32, String> {
+    let opts = parse_args(env::args().skip(1))?;
+
+    if opts.show_help {
+        print_help();
+        return Ok(0);
+    }
+    if opts.show_version {
+        println!("scrnshrt {}", env!("CARGO_PKG_VERSION"));
+        return Ok(0);
+    }
+
+    let config = load_config()?;
+
+    if opts.interactive {
+        return run_interactive(&config);
+    }
+
+    if opts.print_dir {
+        let dir = fs::canonicalize(&config.location).unwrap_or(config.location);
+        println!("{}", dir.display());
+        return Ok(0);
+    }
+
+    if opts.clean {
+        let screenshots = find_screenshots(&config, has_screenshot_xattr)?;
+        if screenshots.is_empty() {
+            println!(
+                "No screenshot files found in '{}'.",
+                config.location.display()
+            );
+            return Ok(0);
+        }
+
+        trash_files(&screenshots)?;
+        let count = screenshots.len();
+        let noun = if count == 1 {
+            "screenshot"
+        } else {
+            "screenshots"
+        };
+        for path in &screenshots {
+            println!("{}", path.display());
+        }
+        println!("Moved {count} {noun} to Trash.");
+        return Ok(0);
+    }
+
+    let latest = find_latest_screenshot(&config, has_screenshot_xattr)?;
+    let path_str = latest.to_string_lossy().into_owned();
+
+    copy_to_pasteboard(&path_str)?;
+    println!("{path_str}");
+
+    if opts.open {
+        open_in_preview(&latest)?;
+    }
+
+    Ok(0)
+}
+
+fn main() {
+    match run() {
+        Ok(code) => {
+            if code != 0 {
+                std::process::exit(code);
+            }
+        }
+        Err(err) => {
+            eprintln!("scrnshrt: {err}");
+            std::process::exit(1);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::thread;
+    use std::time::Duration;
+
+    fn make_temp_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("scrnshrt-test-{label}-{nanos}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn parses_cli_flags() {
+        assert_eq!(
+            parse_args(Vec::<&str>::new()).unwrap(),
+            CliOptions {
+                open: false,
+                clean: false,
+                print_dir: false,
+                interactive: false,
+                show_help: false,
+                show_version: false
+            }
+        );
+        assert!(parse_args(["-o"]).unwrap().open);
+        assert!(parse_args(["--open"]).unwrap().open);
+        assert!(parse_args(["-i"]).unwrap().interactive);
+        assert!(parse_args(["--interactive"]).unwrap().interactive);
+        assert!(parse_args(["-c"]).unwrap().clean);
+        assert!(parse_args(["--clean"]).unwrap().clean);
+        assert!(parse_args(["-d"]).unwrap().print_dir);
+        assert!(parse_args(["--dir"]).unwrap().print_dir);
+        assert!(parse_args(["-c", "-o"]).is_err());
+        assert!(parse_args(["-d", "-o"]).is_err());
+        assert!(parse_args(["-d", "-c"]).is_err());
+        assert!(parse_args(["-i", "-o"]).is_err());
+        assert!(parse_args(["-i", "-c"]).is_err());
+        assert!(parse_args(["-i", "-d"]).is_err());
+        assert!(parse_args(["-h"]).unwrap().show_help);
+        assert!(parse_args(["--help"]).unwrap().show_help);
+        assert!(parse_args(["-V"]).unwrap().show_version);
+        assert!(parse_args(["--version"]).unwrap().show_version);
+        assert!(parse_args(["--unknown"]).is_err());
+    }
+
+    #[test]
+    fn formats_quoted_csv_paths() {
+        assert_eq!(
+            format_quoted_csv(&[PathBuf::from(
+                "/Users/qingyun/Desktop/Screenshot 2026-12-18 at 6.16.39\u{202F}PM.png"
+            )]),
+            "\"/Users/qingyun/Desktop/Screenshot 2026-12-18 at 6.16.39\u{202F}PM.png\""
+        );
+        assert_eq!(
+            format_quoted_csv(&[PathBuf::from("/tmp/a.png"), PathBuf::from("/tmp/b.png")]),
+            "\"/tmp/a.png\", \"/tmp/b.png\""
+        );
+        assert_eq!(
+            format_quoted_csv(&[PathBuf::from("/tmp/a\"b\\c.png")]),
+            "\"/tmp/a\\\"b\\\\c.png\""
+        );
+    }
+
+    #[test]
+    fn interactive_vim_navigation_and_selection() {
+        let items = vec![
+            PathBuf::from("/d/1.png"),
+            PathBuf::from("/d/2.png"),
+            PathBuf::from("/d/3.png"),
+            PathBuf::from("/d/4.png"),
+        ];
+        let mut state = InteractiveState::new(items.clone());
+
+        // Move down with j, select item 2, jump to bottom with G, select item 4.
+        assert_eq!(
+            state.handle_key(Key::Char('j'), 2),
+            InteractiveAction::None
+        );
+        assert_eq!(state.cursor, 1);
+        state.handle_key(Key::Char(' '), 2);
+        assert_eq!(state.selected, vec![items[1].clone()]);
+        assert_eq!(state.cursor, 2);
+
+        state.handle_key(Key::Char('G'), 2);
+        assert_eq!(state.cursor, 3);
+        assert_eq!(state.scroll, 2);
+        state.handle_key(Key::Char(' '), 2);
+        assert_eq!(state.selected, vec![items[1].clone(), items[3].clone()]);
+
+        // 'v' targets the most recently selected item (item 4), even after moving away.
+        state.handle_key(Key::Char('g'), 2);
+        state.handle_key(Key::Char('g'), 2);
+        assert_eq!(state.cursor, 0);
+        assert_eq!(state.scroll, 0);
+        assert_eq!(
+            state.handle_key(Key::Char('v'), 2),
+            InteractiveAction::View(items[3].clone())
+        );
+
+        // Enter confirms all selected items in selection order.
+        assert_eq!(
+            state.handle_key(Key::Enter, 2),
+            InteractiveAction::Confirm(vec![items[1].clone(), items[3].clone()])
+        );
+
+        // Pressing 'd' with selections targets all selected items and clamps cursor on removal.
+        assert_eq!(
+            state.handle_key(Key::Char('d'), 2),
+            InteractiveAction::Delete(vec![items[1].clone(), items[3].clone()])
+        );
+        state.remove_paths(&[items[1].clone(), items[3].clone()]);
+        assert_eq!(state.items, vec![items[0].clone(), items[2].clone()]);
+        assert!(state.selected.is_empty());
+
+        // With nothing selected, 'v', 'd', and Enter fall back to the highlighted item.
+        state.handle_key(Key::Char('k'), 2);
+        assert_eq!(
+            state.handle_key(Key::Char('v'), 2),
+            InteractiveAction::View(items[0].clone())
+        );
+        assert_eq!(
+            state.handle_key(Key::Char('d'), 2),
+            InteractiveAction::Delete(vec![items[0].clone()])
+        );
+        assert_eq!(
+            state.handle_key(Key::Enter, 2),
+            InteractiveAction::Confirm(vec![items[0].clone()])
+        );
+
+        // Cancel keys.
+        assert_eq!(
+            state.handle_key(Key::Char('q'), 2),
+            InteractiveAction::Cancel
+        );
+        assert_eq!(state.handle_key(Key::Esc, 2), InteractiveAction::Cancel);
+        assert_eq!(
+            state.handle_key(Key::Ctrl('c'), 2),
+            InteractiveAction::Cancel
+        );
+    }
+
+    #[test]
+    fn interactive_toggle_deselect_updates_last_selected() {
+        let items = vec![
+            PathBuf::from("/d/1.png"),
+            PathBuf::from("/d/2.png"),
+            PathBuf::from("/d/3.png"),
+        ];
+        let mut state = InteractiveState::new(items.clone());
+
+        // Select 1, then 2.
+        state.handle_key(Key::Char(' '), 5);
+        state.handle_key(Key::Char(' '), 5);
+        assert_eq!(state.view_target(), Some(items[1].clone()));
+
+        // Move back up to 2 and deselect it; last selected reverts to 1.
+        state.handle_key(Key::Char('k'), 5);
+        state.handle_key(Key::Char(' '), 5);
+        assert_eq!(state.selected, vec![items[0].clone()]);
+        assert_eq!(state.view_target(), Some(items[0].clone()));
+    }
+
+    #[test]
+    fn interactive_half_page_and_pending_g_reset() {
+        let items: Vec<PathBuf> = (0..10).map(|i| PathBuf::from(format!("/d/{i}.png"))).collect();
+        let mut state = InteractiveState::new(items);
+
+        state.handle_key(Key::Ctrl('d'), 6); // half_page = 3
+        assert_eq!(state.cursor, 3);
+        state.handle_key(Key::Ctrl('u'), 6);
+        assert_eq!(state.cursor, 0);
+
+        // A single 'g' followed by 'j' cancels pending_g instead of jumping to 0.
+        state.handle_key(Key::Char('G'), 6);
+        assert_eq!(state.cursor, 9);
+        state.handle_key(Key::Char('g'), 6);
+        state.handle_key(Key::Char('k'), 6);
+        assert_eq!(state.cursor, 8);
+        state.handle_key(Key::Char('g'), 6);
+        assert_eq!(state.cursor, 8); // pending_g was cleared by 'k'
+        state.handle_key(Key::Char('g'), 6);
+        assert_eq!(state.cursor, 0);
+    }
+
+    #[test]
+    fn truncates_unicode_safely() {
+        assert_eq!(truncate_to_chars("Screenshot\u{202F}PM.png", 50), "Screenshot\u{202F}PM.png");
+        assert_eq!(truncate_to_chars("截屏2026-12-18.png", 5), "截屏20…");
+        assert_eq!(truncate_to_chars("abc", 1), "…");
+        assert_eq!(truncate_to_chars("abc", 0), "");
+    }
+
+    #[test]
+    fn expands_tilde_paths() {
+        let home = Path::new("/Users/tester");
+        assert_eq!(expand_tilde("~", Some(home)), PathBuf::from("/Users/tester"));
+        assert_eq!(
+            expand_tilde("~/Pictures/Screenshots", Some(home)),
+            PathBuf::from("/Users/tester/Pictures/Screenshots")
+        );
+        assert_eq!(
+            expand_tilde("/tmp/shots", Some(home)),
+            PathBuf::from("/tmp/shots")
+        );
+    }
+
+    #[test]
+    fn matches_names_and_extensions() {
+        assert!(matches_screenshot_name(
+            "Screenshot 2026-12-18 at 6.16.39\u{202F}PM.png",
+            None
+        ));
+        assert!(matches_screenshot_name(
+            "Screen Shot 2022-01-01 at 12.00.00 PM.png",
+            None
+        ));
+        assert!(matches_screenshot_name("MyShot 001.jpg", Some("MyShot")));
+        assert!(!matches_screenshot_name("vacation.png", None));
+
+        assert!(has_supported_extension(Path::new("a.PNG"), None));
+        assert!(has_supported_extension(Path::new("a.heic"), None));
+        assert!(has_supported_extension(Path::new("a.webp"), Some("webp")));
+        assert!(!has_supported_extension(Path::new("notes.txt"), None));
+    }
+
+    #[test]
+    fn picks_newest_screenshot_and_ignores_unrelated_files() {
+        let dir = make_temp_dir("latest");
+        let older = dir.join("Screenshot 2026-12-18 at 1.00.00\u{202F}PM.png");
+        let newer = dir.join("Screenshot 2026-12-18 at 2.00.00\u{202F}PM.png");
+        let unrelated = dir.join("random_image.png");
+        let hidden = dir.join(".Screenshot hidden.png");
+
+        fs::write(&older, b"old").unwrap();
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&newer, b"new").unwrap();
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&unrelated, b"other").unwrap();
+        fs::write(&hidden, b"hidden").unwrap();
+
+        let config = ScreencaptureConfig {
+            location: dir.clone(),
+            custom_name: None,
+            custom_type: None,
+        };
+
+        let all = find_screenshots(&config, |_| false).unwrap();
+        assert_eq!(
+            all,
+            vec![
+                fs::canonicalize(&newer).unwrap(),
+                fs::canonicalize(&older).unwrap(),
+            ]
+        );
+
+        let found = find_latest_screenshot(&config, |_| false).unwrap();
+        assert_eq!(found, fs::canonicalize(&newer).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn xattr_identifies_localized_or_renamed_screenshots() {
+        let dir = make_temp_dir("xattr");
+        let named = dir.join("Screenshot 2026-12-18 at 1.00.00\u{202F}PM.png");
+        let xattr_shot = dir.join("截屏2026-12-18 14.00.00.png");
+
+        fs::write(&named, b"old").unwrap();
+        thread::sleep(Duration::from_millis(25));
+        fs::write(&xattr_shot, b"new").unwrap();
+
+        let config = ScreencaptureConfig {
+            location: dir.clone(),
+            custom_name: None,
+            custom_type: None,
+        };
+
+        let xattr_target = xattr_shot.clone();
+        let found = find_latest_screenshot(&config, |p| p == xattr_target).unwrap();
+        assert_eq!(found, fs::canonicalize(&xattr_shot).unwrap());
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn returns_error_when_no_screenshots_exist() {
+        let dir = make_temp_dir("empty");
+        fs::write(dir.join("notes.txt"), b"hello").unwrap();
+
+        let config = ScreencaptureConfig {
+            location: dir.clone(),
+            custom_name: None,
+            custom_type: None,
+        };
+
+        assert!(find_screenshots(&config, |_| false).unwrap().is_empty());
+        assert!(find_latest_screenshot(&config, |_| false).is_err());
+        fs::remove_dir_all(&dir).unwrap();
+    }
+}
