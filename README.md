@@ -10,7 +10,7 @@ A fast, zero-dependency Rust command-line utility for finding, copying, opening,
 
 - **Zero external dependencies** — uses the Rust standard library, macOS system utilities, and Windows PowerShell.
 - **macOS detection** — respects `com.apple.screencapture` settings and recognizes screenshot metadata, including localized or renamed files.
-- **Windows detection** — defaults to `%USERPROFILE%\Pictures\Screenshots`; set `SCRNSHRT_DIR` to use another folder.
+- **Windows detection** — defaults to `%USERPROFILE%\OneDrive\Pictures\Screenshots`; set `SCRNSHRT_DIR` to use another folder.
 - **Clipboard and pipelines** — copies the selected absolute path or paths to the clipboard and prints them to `stdout`, making them easy to paste into an agent prompt or pass to another command.
 - **Interactive picker (`-i`)** — offers a Vim-style multi-select picker on macOS and a numbered console picker on Windows; both can open or remove screenshots.
 - **Safe deletion** — moves files to the macOS Trash or Windows Recycle Bin instead of permanently deleting them.
@@ -102,7 +102,7 @@ scrnshrt -d
 
 ## Interactive Mode (`-i` / `--interactive`)
 
-On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buffer. On Windows, it lists numbered screenshots in the console and accepts a selection at the prompt. In both modes, only the final selected path or paths are written to `stdout`, so the command can be used in pipelines.
+On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buffer. On Windows, it uses `fzf` for a full-screen fuzzy picker when `fzf` is installed; otherwise, it falls back to the numbered console picker. In both modes, only the final selected path or paths are written to `stdout`, so the command can be used in pipelines.
 
 ### macOS Keybindings
 
@@ -119,6 +119,21 @@ On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buff
 | `d` | Move selected screenshots to the Trash (or the highlighted item if nothing is selected) and refresh the list |
 | `Enter` | Exit, copy selected absolute paths to the pasteboard, and print them to `stdout` (falls back to the highlighted item if nothing is selected) |
 | `q` / `Esc` / `Ctrl-C` | Cancel without modifying the pasteboard or printing to `stdout` (exits with status `130`) |
+
+### Windows Picker
+
+When `fzf` is available on `PATH`, the Windows picker supports fuzzy search, multi-select, and these actions:
+
+| Key | Action |
+| --- | --- |
+| `j` / `k` | Move down / up |
+| `Space` / `Tab` | Toggle selection and move down |
+| `Enter` | Copy selected paths (or the current item) to the clipboard and `stdout` |
+| `v` | Open the selected screenshot |
+| `d` | Move selected screenshots to the Recycle Bin |
+| `q` / `Esc` | Cancel |
+
+Without `fzf`, the numbered console picker remains available. `yazi` is a full-screen file manager; `fzf` is used here as the focused picker.
 
 ### Output Format
 
@@ -144,7 +159,7 @@ On macOS, `scrnshrt` reads `com.apple.screencapture` via `/usr/bin/defaults`:
 
 Any non-hidden file with a supported extension is treated as a screenshot if **either** its name matches one of the prefixes **or** it carries the `com.apple.metadata:kMDItemIsScreenCapture` extended attribute. Results are sorted newest first by modification time (falling back to creation time, then filename).
 
-On Windows, the default directory is `%USERPROFILE%\Pictures\Screenshots` and detection uses common `Screenshot` filename prefixes and supported image extensions. Set `SCRNSHRT_DIR` if Windows saves screenshots in another location.
+On Windows, the default directory is `%USERPROFILE%\OneDrive\Pictures\Screenshots` and detection uses common `Screenshot` filename prefixes and supported image extensions. Set `SCRNSHRT_DIR` if Windows saves screenshots in another location.
 
 ---
 

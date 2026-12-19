@@ -177,7 +177,7 @@ fn load_config() -> Result<ScreencaptureConfig, String> {
 
 #[cfg(any(target_os = "windows", test))]
 fn windows_screenshot_directory(home: &Path, override_dir: Option<PathBuf>) -> PathBuf {
-    override_dir.unwrap_or_else(|| home.join("Pictures").join("Screenshots"))
+    override_dir.unwrap_or_else(|| home.join("OneDrive").join("Pictures").join("Screenshots"))
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -361,6 +361,34 @@ fn trash_files(paths: &[PathBuf]) -> Result<(), String> {
 }
 
 #[cfg(target_os = "windows")]
+fn windows_fileio_path(path: &Path) -> PathBuf {
+    let Some(path) = path.to_str() else {
+        return path.to_path_buf();
+    };
+
+    if path
+        .get(..8)
+        .is_some_and(|prefix| prefix.eq_ignore_ascii_case("\\\\?\\UNC\\"))
+    {
+        return PathBuf::from(format!("\\\\{}", &path[8..]));
+    }
+
+    if let Some(path) = path.strip_prefix("\\\\?\\") {
+        let bytes = path.as_bytes();
+        if bytes.first().is_some_and(|byte| byte.is_ascii_alphabetic())
+            && bytes.get(1) == Some(&b':')
+            && bytes
+                .get(2)
+                .is_some_and(|byte| *byte == b'\\' || *byte == b'/')
+        {
+            return PathBuf::from(path);
+        }
+    }
+
+    PathBuf::from(path)
+}
+
+#[cfg(target_os = "windows")]
 fn trash_files(paths: &[PathBuf]) -> Result<(), String> {
     let script = r#"
 $ErrorActionPreference = 'Stop'
@@ -379,7 +407,7 @@ try {
 
     for path in paths {
         let output = powershell(script)
-            .env("SCRNSHRT_PATH", path)
+            .env("SCRNSHRT_PATH", windows_fileio_path(path))
             .output()
             .map_err(|err| {
                 format!("Failed to start PowerShell for Recycle Bin operation: {err}")
@@ -1237,6 +1265,132 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
 }
 
 #[cfg(target_os = "windows")]
+enum FzfResult {
+    Unavailable,
+    Cancelled,
+    Selected { key: String, paths: Vec<PathBuf> },
+}
+
+#[cfg(target_os = "windows")]
+fn parse_fzf_output(output: &str, items: &[PathBuf]) -> Result<(String, Vec<PathBuf>), String> {
+    let mut lines = output.lines();
+    let key = lines.next().unwrap_or_default().trim_end_matches('\r');
+    let mut paths = Vec::new();
+
+    for selected_name in lines {
+        let selected_name = selected_name.trim_end_matches('\r');
+        let path = items
+            .iter()
+            .find(|path| display_name(path) == selected_name)
+            .ok_or_else(|| format!("fzf returned an unknown screenshot: {selected_name}"))?;
+        paths.push(path.clone());
+    }
+
+    Ok((key.to_string(), paths))
+}
+
+#[cfg(target_os = "windows")]
+fn run_fzf_picker(items: &[PathBuf]) -> Result<FzfResult, String> {
+    let mut child = match Command::new("fzf")
+        .args([
+            "--multi",
+            "--expect=d,v,q",
+            "--bind=j:down,k:up,space:toggle+down,tab:toggle+down",
+            "--bind=ctrl-a:select-all,ctrl-u:deselect-all",
+            "--prompt=Screenshots> ",
+            "--header=J/K: move | Space/Tab: select | Enter: copy | V: view | D: recycle | Q: quit",
+            "--layout=reverse",
+            "--border",
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::inherit())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {
+            return Ok(FzfResult::Unavailable);
+        }
+        Err(err) => return Err(format!("Failed to start fzf: {err}")),
+    };
+
+    let input = items
+        .iter()
+        .map(|path| display_name(path))
+        .collect::<Vec<_>>()
+        .join("\n");
+    if let Some(mut stdin) = child.stdin.take() {
+        if let Err(err) = stdin.write_all(input.as_bytes()) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("Failed to send screenshots to fzf: {err}"));
+        }
+    }
+
+    let output = child
+        .wait_with_output()
+        .map_err(|err| format!("Failed to read fzf output: {err}"))?;
+    match output.status.code() {
+        Some(130) | Some(1) => return Ok(FzfResult::Cancelled),
+        Some(0) => {}
+        _ => {
+            return Err(format!(
+                "fzf failed: {}",
+                String::from_utf8_lossy(&output.stderr).trim()
+            ));
+        }
+    }
+
+    let output = String::from_utf8(output.stdout)
+        .map_err(|err| format!("fzf returned invalid UTF-8 output: {err}"))?;
+    let (key, paths) = parse_fzf_output(&output, items)?;
+    if paths.is_empty() {
+        return Ok(FzfResult::Cancelled);
+    }
+    Ok(FzfResult::Selected { key, paths })
+}
+
+#[cfg(target_os = "windows")]
+fn run_fzf_interactive(
+    config: &ScreencaptureConfig,
+    mut items: Vec<PathBuf>,
+) -> Result<Option<i32>, String> {
+    loop {
+        match run_fzf_picker(&items)? {
+            FzfResult::Unavailable => return Ok(None),
+            FzfResult::Cancelled => return Ok(Some(130)),
+            FzfResult::Selected { key, .. } if key == "q" => return Ok(Some(130)),
+            FzfResult::Selected { key, paths } if key.is_empty() => {
+                let formatted = format_quoted_csv(&paths);
+                copy_to_pasteboard(&formatted)?;
+                println!("{formatted}");
+                return Ok(Some(0));
+            }
+            FzfResult::Selected { key, paths } if key == "v" => {
+                if let Some(path) = paths.first() {
+                    open_in_preview(path)?;
+                }
+            }
+            FzfResult::Selected { key, paths } if key == "d" => {
+                trash_files(&paths)?;
+                items = find_screenshots(config, has_screenshot_xattr)?;
+                if items.is_empty() {
+                    eprintln!(
+                        "Moved {} screenshot(s) to the Recycle Bin. No screenshot files left in '{}'.",
+                        paths.len(),
+                        config.location.display()
+                    );
+                    return Ok(Some(0));
+                }
+            }
+            FzfResult::Selected { key, .. } => {
+                return Err(format!("fzf returned an unexpected action: {key}"));
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
 fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
     use std::fs::OpenOptions;
     use std::io::{BufRead, BufReader};
@@ -1248,6 +1402,10 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
             config.location.display()
         );
         return Ok(1);
+    }
+
+    if let Some(code) = run_fzf_interactive(config, screenshots.clone())? {
+        return Ok(code);
     }
 
     let console_in = OpenOptions::new()
@@ -1664,7 +1822,7 @@ mod tests {
         let home = Path::new("profile");
         assert_eq!(
             windows_screenshot_directory(home, None),
-            home.join("Pictures").join("Screenshots")
+            home.join("OneDrive").join("Pictures").join("Screenshots")
         );
         assert_eq!(
             windows_screenshot_directory(home, Some(PathBuf::from("custom shots"))),
@@ -1701,6 +1859,38 @@ mod tests {
         assert!(parse_selection_indices("4", 3).is_err());
         assert!(parse_selection_indices("1,1", 3).is_err());
         assert!(parse_selection_indices("one", 3).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn parses_fzf_screenshot_selection() {
+        let items = vec![
+            PathBuf::from(r"C:\shots\Screenshot one.png"),
+            PathBuf::from(r"C:\shots\Screenshot two.png"),
+        ];
+        let (key, selected) =
+            parse_fzf_output("\nScreenshot two.png\r\nScreenshot one.png\r\n", &items).unwrap();
+
+        assert_eq!(key, "");
+        assert_eq!(selected, vec![items[1].clone(), items[0].clone()]);
+        assert!(parse_fzf_output("\nmissing.png\n", &items).is_err());
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn converts_extended_paths_for_windows_fileio() {
+        assert_eq!(
+            windows_fileio_path(Path::new(r"\\?\C:\shots\image.png")),
+            PathBuf::from(r"C:\shots\image.png")
+        );
+        assert_eq!(
+            windows_fileio_path(Path::new(r"\\?\UNC\server\share\image.png")),
+            PathBuf::from(r"\\server\share\image.png")
+        );
+        assert_eq!(
+            windows_fileio_path(Path::new(r"C:\shots\image.png")),
+            PathBuf::from(r"C:\shots\image.png")
+        );
     }
 
     #[test]
