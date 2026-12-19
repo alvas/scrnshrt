@@ -157,9 +157,9 @@ On macOS, `scrnshrt` reads `com.apple.screencapture` via `/usr/bin/defaults`:
 - **`name`** — custom screenshot filename prefix (checked in addition to `"Screenshot "` and `"Screen Shot "`)
 - **`type`** — custom file extension (checked in addition to `png`, `jpg`, `jpeg`, `tiff`, `tif`, `heic`, `pdf`, `gif`, `bmp`)
 
-Any non-hidden file with a supported extension is treated as a screenshot if **either** its name matches one of the prefixes **or** it carries the `com.apple.metadata:kMDItemIsScreenCapture` extended attribute. Results are sorted newest first by modification time (falling back to creation time, then filename).
+Any non-hidden file with a supported extension is treated as a screenshot if its name matches one of the prefixes or it carries the `com.apple.metadata:kMDItemIsScreenCapture` extended attribute. Renamed screenshots remain detectable when that metadata is preserved. Results are sorted newest first by modification time (falling back to creation time, then filename).
 
-On Windows, the default directory is `%USERPROFILE%\OneDrive\Pictures\Screenshots` and detection uses common `Screenshot` filename prefixes and supported image extensions. Set `SCRNSHRT_DIR` if Windows saves screenshots in another location.
+On Windows, the default directory is `%USERPROFILE%\OneDrive\Pictures\Screenshots`. Any non-hidden file with a supported extension in that directory is included, so renaming it does not hide it. Set `SCRNSHRT_DIR` if Windows saves screenshots in another location.
 
 ---
 

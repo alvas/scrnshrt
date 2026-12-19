@@ -215,6 +215,19 @@ fn starts_with_ignore_ascii_case(value: &str, prefix: &str) -> bool {
         .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
 }
 
+fn is_screenshot_candidate<F>(
+    file_name: &str,
+    path: &Path,
+    custom_name: Option<&str>,
+    include_unmarked_images: bool,
+    xattr_check: &F,
+) -> bool
+where
+    F: Fn(&Path) -> bool,
+{
+    include_unmarked_images || matches_screenshot_name(file_name, custom_name) || xattr_check(path)
+}
+
 #[cfg(target_os = "macos")]
 fn has_screenshot_xattr(path: &Path) -> bool {
     use std::ffi::{c_char, c_int, c_void, CString};
@@ -292,8 +305,13 @@ where
             continue;
         }
 
-        let is_screenshot = matches_screenshot_name(&file_name, config.custom_name.as_deref())
-            || xattr_check(&path);
+        let is_screenshot = is_screenshot_candidate(
+            &file_name,
+            &path,
+            config.custom_name.as_deref(),
+            cfg!(target_os = "windows"),
+            &xattr_check,
+        );
         if !is_screenshot {
             continue;
         }
@@ -1915,6 +1933,16 @@ mod tests {
         };
 
         let all = find_screenshots(&config, |_| false).unwrap();
+        #[cfg(target_os = "windows")]
+        assert_eq!(
+            all,
+            vec![
+                fs::canonicalize(&unrelated).unwrap(),
+                fs::canonicalize(&newer).unwrap(),
+                fs::canonicalize(&older).unwrap(),
+            ]
+        );
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(
             all,
             vec![
@@ -1922,8 +1950,10 @@ mod tests {
                 fs::canonicalize(&older).unwrap(),
             ]
         );
-
         let found = find_latest_screenshot(&config, |_| false).unwrap();
+        #[cfg(target_os = "windows")]
+        assert_eq!(found, fs::canonicalize(&unrelated).unwrap());
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(found, fs::canonicalize(&newer).unwrap());
 
         fs::remove_dir_all(&dir).unwrap();
@@ -1946,9 +1976,60 @@ mod tests {
             custom_type: None,
         };
         let found = find_screenshots(&config, |_| false).unwrap();
+        #[cfg(target_os = "windows")]
+        assert_eq!(found.len(), 3);
+        #[cfg(not(target_os = "windows"))]
         assert_eq!(found.len(), 2);
         assert!(found.contains(&fs::canonicalize(numbered).unwrap()));
         assert!(found.contains(&fs::canonicalize(underscored).unwrap()));
+        #[cfg(target_os = "windows")]
+        assert!(found.contains(&fs::canonicalize(unrelated).unwrap()));
+
+        fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn detects_renamed_images_for_windows_and_macos_policies() {
+        let renamed = Path::new("renamed.png");
+        assert!(is_screenshot_candidate(
+            "renamed.png",
+            renamed,
+            None,
+            true,
+            &|_| false
+        ));
+        assert!(is_screenshot_candidate(
+            "renamed.png",
+            renamed,
+            None,
+            false,
+            &|path| path == renamed
+        ));
+        assert!(!is_screenshot_candidate(
+            "renamed.png",
+            renamed,
+            None,
+            false,
+            &|_| false
+        ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn detects_renamed_images_in_windows_screenshot_directory() {
+        let dir = make_temp_dir("windows-renamed");
+        let renamed = dir.join("renamed.png");
+        fs::write(&renamed, b"image").unwrap();
+
+        let config = ScreencaptureConfig {
+            location: dir.clone(),
+            custom_name: None,
+            custom_type: None,
+        };
+        assert_eq!(
+            find_screenshots(&config, |_| false).unwrap(),
+            vec![fs::canonicalize(&renamed).unwrap()]
+        );
 
         fs::remove_dir_all(&dir).unwrap();
     }
@@ -1957,11 +2038,10 @@ mod tests {
     fn xattr_identifies_localized_or_renamed_screenshots() {
         let dir = make_temp_dir("xattr");
         let named = dir.join("Screenshot 2026-12-18 at 1.00.00\u{202F}PM.png");
-        let xattr_shot = dir.join("截屏2026-12-18 14.00.00.png");
+        let xattr_shot = dir.join("renamed.png");
 
         fs::write(&named, b"old").unwrap();
-        thread::sleep(Duration::from_millis(25));
-        fs::write(&xattr_shot, b"new").unwrap();
+        fs::rename(&named, &xattr_shot).unwrap();
 
         let config = ScreencaptureConfig {
             location: dir.clone(),
