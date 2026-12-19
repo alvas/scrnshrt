@@ -1,26 +1,28 @@
 # scrnshrt
 
-A fast, zero-dependency macOS command-line utility written in Rust for finding, copying, opening, picking, and cleaning up screenshots.
+A fast, zero-dependency Rust command-line utility for finding, copying, opening, picking, and cleaning up screenshots on macOS and Windows.
 
-It automatically respects your macOS `com.apple.screencapture` configuration, handles localized or renamed screenshot files via extended attributes, preserves UTF-8 filenames (such as macOS's narrow no-break space `U+202F`) on the pasteboard, and includes an interactive `fzf`-style picker rendered over `/dev/tty`.
+`scrnshrt` also makes it easy to include screenshots in coding-agent conversations: copy a screenshot path and paste it into Claude Code, Codex, GitHub Copilot, Antigravity, or your shell workflow. Interactive mode lets you choose one or more screenshots first.
 
 ---
 
 ## Features
 
-- **Zero external dependencies** — built purely with the Rust standard library and native macOS system tools (`defaults`, `pbcopy`, `open`, `trash`) and syscalls (`getxattr`, `termios`, `ioctl`, `poll`).
-- **System-aware detection** — reads `location`, `name`, and `type` from `com.apple.screencapture`, checks both filename prefixes and the `com.apple.metadata:kMDItemIsScreenCapture` extended attribute, skips hidden files, and sorts newest first.
-- **Unicode-safe clipboard** — ensures `LC_CTYPE=UTF-8` is passed to `pbcopy` when no locale variable is set, avoiding corrupted paths containing non-ASCII spaces or characters.
-- **Interactive picker (`-i`)** — Vim-style navigation, multi-select with selection-order tracking, quick preview, Trash cleanup, and `/dev/tty` rendering so it composes cleanly in shell pipelines.
-- **Safe deletion** — moves files to the macOS Trash (`/usr/bin/trash -s`) instead of permanently deleting them.
+- **Zero external dependencies** — uses the Rust standard library, macOS system utilities, and Windows PowerShell.
+- **macOS detection** — respects `com.apple.screencapture` settings and recognizes screenshot metadata, including localized or renamed files.
+- **Windows detection** — defaults to `%USERPROFILE%\Pictures\Screenshots`; set `SCRNSHRT_DIR` to use another folder.
+- **Clipboard and pipelines** — copies the selected absolute path or paths to the clipboard and prints them to `stdout`, making them easy to paste into an agent prompt or pass to another command.
+- **Interactive picker (`-i`)** — offers a Vim-style multi-select picker on macOS and a numbered console picker on Windows; both can open or remove screenshots.
+- **Safe deletion** — moves files to the macOS Trash or Windows Recycle Bin instead of permanently deleting them.
 
 ---
 
 ## Requirements
 
-- **macOS** (uses macOS-specific screenshot metadata and system binaries)
+- **macOS** or **Windows 10+**
 - **Rust toolchain** (edition 2021) to build from source
-- Terminal permission to access your screenshot folder (by default `~/Desktop`) under **System Settings → Privacy & Security → Files and Folders** (or **Full Disk Access**)
+- On macOS, terminal permission to access your screenshot folder (by default `~/Desktop`) under **System Settings → Privacy & Security → Files and Folders** (or **Full Disk Access**)
+- On Windows, PowerShell for clipboard, open, and Recycle Bin operations (included with Windows)
 
 ---
 
@@ -34,15 +36,21 @@ cd scrnshrt
 cargo build --release
 ```
 
-Install `scrnshrt` onto your `PATH` (for example, `~/.cargo/bin`):
+On macOS, install `scrnshrt` onto your `PATH` (for example, `~/.cargo/bin`):
 
 ```sh
 ln -s "$(pwd)/target/release/scrnshrt" ~/.cargo/bin/scrnshrt
 ```
 
+On Windows, install it with Cargo:
+
+```powershell
+cargo install --path .
+```
+
 ### Optional short command (`ss`)
 
-If you want a shorter command that also works in **non-interactive shells** (such as Yazi's `:` prompt, shell scripts, or editor commands where `.zshrc` aliases aren't loaded), create a symlink next to `scrnshrt`:
+On macOS, if you want a shorter command that also works in **non-interactive shells** (such as Yazi's `:` prompt, shell scripts, or editor commands where `.zshrc` aliases aren't loaded), create a symlink next to `scrnshrt`:
 
 ```sh
 ln -s scrnshrt ~/.cargo/bin/ss
@@ -58,10 +66,10 @@ scrnshrt [OPTIONS]
 
 | Flag | Description |
 | --- | --- |
-| *(none)* | Find the latest screenshot, copy its absolute path to the pasteboard, and print it to `stdout` |
-| `-o`, `--open` | Same as above, and also open the screenshot in Preview for markup |
-| `-i`, `--interactive` | Open the interactive picker over `/dev/tty` (pipeline-friendly) |
-| `-c`, `--clean` | Move all detected screenshot files to the Trash and print their paths |
+| *(none)* | Find the latest screenshot, copy its absolute path to the clipboard, and print it to `stdout` |
+| `-o`, `--open` | Same as above, and also open the screenshot in the default image viewer |
+| `-i`, `--interactive` | Open the interactive picker (pipeline-friendly) |
+| `-c`, `--clean` | Move all detected screenshot files to the Trash / Recycle Bin and print their paths |
 | `-d`, `--dir` | Print the configured screenshot directory path |
 | `-h`, `--help` | Show help information |
 | `-V`, `--version` | Show version information |
@@ -74,7 +82,7 @@ scrnshrt [OPTIONS]
 # Copy the latest screenshot path and print it
 scrnshrt
 
-# Copy the latest screenshot path and open it in Preview
+# Copy the latest screenshot path and open it in the default image viewer
 scrnshrt -o
 
 # Pick one or more screenshots interactively and capture the quoted CSV output
@@ -94,9 +102,9 @@ scrnshrt -d
 
 ## Interactive Mode (`-i` / `--interactive`)
 
-Interactive mode renders directly to `/dev/tty` inside an alternate screen buffer and writes final output to `stdout`, allowing it to be used in pipelines just like `fzf`. The terminal state is always restored cleanly on exit.
+On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buffer. On Windows, it lists numbered screenshots in the console and accepts a selection at the prompt. In both modes, only the final selected path or paths are written to `stdout`, so the command can be used in pipelines.
 
-### Keybindings
+### macOS Keybindings
 
 | Key | Action |
 | --- | --- |
@@ -114,25 +122,29 @@ Interactive mode renders directly to `/dev/tty` inside an alternate screen buffe
 
 ### Output Format
 
-On `Enter`, each selected path is wrapped in double quotes (escaping `\` and `"`) and joined with `, ` in selection order:
+In the macOS picker, pressing `Enter` wraps each selected path in double quotes (escaping `\` and `"`) and joins them with `, ` in selection order:
 
 ```text
 "/Users/you/Desktop/Screenshot 2026-12-18 at 6.32.10 PM.png", "/Users/you/Desktop/Screenshot 2026-12-18 at 6.16.39 PM.png"
 ```
 
-When multiple screenshots are selected, the most recently selected item is marked with `[*]` (others with `[x]`) so you can immediately tell which file `v` will open.
+On Windows, enter numbers such as `1,3` to copy selections, `v 2` to open a screenshot, `d 1,3` to move selections to the Recycle Bin, or `q` to quit. Press Enter without a selection to choose the newest screenshot.
+
+When multiple screenshots are selected in the macOS picker, the most recently selected item is marked with `[*]` (others with `[x]`) so you can immediately tell which file `v` will open.
 
 ---
 
 ## How Screenshots Are Detected
 
-`scrnshrt` reads `com.apple.screencapture` via `/usr/bin/defaults`:
+On macOS, `scrnshrt` reads `com.apple.screencapture` via `/usr/bin/defaults`:
 
 - **`location`** — screenshot directory (defaults to `~/Desktop`; supports `~` expansion)
 - **`name`** — custom screenshot filename prefix (checked in addition to `"Screenshot "` and `"Screen Shot "`)
 - **`type`** — custom file extension (checked in addition to `png`, `jpg`, `jpeg`, `tiff`, `tif`, `heic`, `pdf`, `gif`, `bmp`)
 
 Any non-hidden file with a supported extension is treated as a screenshot if **either** its name matches one of the prefixes **or** it carries the `com.apple.metadata:kMDItemIsScreenCapture` extended attribute. Results are sorted newest first by modification time (falling back to creation time, then filename).
+
+On Windows, the default directory is `%USERPROFILE%\Pictures\Screenshots` and detection uses common `Screenshot` filename prefixes and supported image extensions. Set `SCRNSHRT_DIR` if Windows saves screenshots in another location.
 
 ---
 
@@ -158,7 +170,7 @@ cargo build --release
 ├── Cargo.lock
 ├── README.md
 └── src
-    └── main.rs   # CLI parsing, screenshot discovery, macOS integrations, and interactive TUI
+    └── main.rs   # CLI parsing, screenshot discovery, platform integrations, and interactive picker
 ```
 
 ## License
