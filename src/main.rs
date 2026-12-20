@@ -401,22 +401,39 @@ where
 }
 
 #[cfg(target_os = "macos")]
+const FINDER_TRASH_SCRIPT: &str = r#"on run argv
+    set targetFile to POSIX file (item 1 of argv) as alias
+    tell application "Finder" to delete targetFile
+end run"#;
+
+#[cfg(target_os = "macos")]
+fn finder_trash_command(path: &Path) -> Command {
+    let mut command = Command::new("/usr/bin/osascript");
+    command.args(["-e", FINDER_TRASH_SCRIPT]).arg(path);
+    command
+}
+
+#[cfg(target_os = "macos")]
 fn trash_files(paths: &[PathBuf]) -> Result<(), String> {
-    for chunk in paths.chunks(200) {
-        let output = Command::new("/usr/bin/trash")
-            .arg("-s")
-            .args(chunk)
+    for path in paths {
+        let output = finder_trash_command(path)
             .stderr(Stdio::piped())
             .output()
-            .map_err(|err| format!("Failed to run /usr/bin/trash: {err}"))?;
+            .map_err(|err| format!("Failed to ask Finder to move screenshot to Trash: {err}"))?;
 
         if !output.status.success() {
             let stderr = String::from_utf8_lossy(&output.stderr);
             let detail = stderr.trim();
             return if detail.is_empty() {
-                Err(format!("trash exited with status {}", output.status))
+                Err(format!(
+                    "Finder Trash operation exited with status {}",
+                    output.status
+                ))
             } else {
-                Err(format!("Failed to move screenshots to Trash: {detail}"))
+                Err(format!(
+                    "Failed to move '{}' to Trash: {detail}",
+                    path.display()
+                ))
             };
         }
     }
@@ -674,6 +691,52 @@ fn open_in_preview(path: &Path) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(target_os = "macos")]
+fn open_with_default_app(path: &Path) -> Result<(), String> {
+    let output = Command::new("/usr/bin/open")
+        .args(["-a", "Preview"])
+        .arg(path)
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("Failed to open screenshot in Preview: {err}"))?;
+
+    if !output.status.success() {
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        let detail = stderr.trim();
+        return if detail.is_empty() {
+            Err(format!("open exited with status {}", output.status))
+        } else {
+            Err(format!(
+                "Failed to open '{}' in Preview: {detail}",
+                path.display()
+            ))
+        };
+    }
+
+    let script = r#"tell application "Preview" to activate
+delay 0.5
+tell application "System Events" to keystroke "a" using {command down, shift down}"#;
+    let output = Command::new("/usr/bin/osascript")
+        .args(["-e", script])
+        .stderr(Stdio::piped())
+        .output()
+        .map_err(|err| format!("Screenshot opened, but could not enable Preview markup: {err}"))?;
+    if !output.status.success() {
+        let detail = String::from_utf8_lossy(&output.stderr);
+        return Err(format!(
+            "Screenshot opened, but could not enable Preview markup: {}",
+            detail.trim()
+        ));
+    }
+
+    Ok(())
+}
+
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn open_with_default_app(path: &Path) -> Result<(), String> {
+    open_in_preview(path)
+}
+
 #[cfg(target_os = "windows")]
 fn open_in_preview(path: &Path) -> Result<(), String> {
     let script = r#"
@@ -745,48 +808,6 @@ fn windows_command_error(action: &str, output: &Output) -> String {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn write_console(console: &std::fs::File, text: &str) -> io::Result<()> {
-    use std::os::windows::io::AsRawHandle;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn WriteConsoleW(
-            console_output: *mut std::ffi::c_void,
-            buffer: *const u16,
-            chars_to_write: u32,
-            chars_written: *mut u32,
-            reserved: *mut std::ffi::c_void,
-        ) -> i32;
-    }
-
-    let handle = console.as_raw_handle();
-    let wide: Vec<u16> = text.encode_utf16().collect();
-    let mut offset = 0;
-    while offset < wide.len() {
-        let remaining = (wide.len() - offset).min(u32::MAX as usize);
-        let mut written = 0;
-        let result = unsafe {
-            WriteConsoleW(
-                handle,
-                wide[offset..].as_ptr(),
-                remaining as u32,
-                &mut written,
-                std::ptr::null_mut(),
-            )
-        };
-        if result == 0 {
-            return Err(io::Error::last_os_error());
-        }
-        if written == 0 {
-            return Err(io::Error::other("Windows console wrote no characters"));
-        }
-        offset += written as usize;
-    }
-
-    Ok(())
-}
-
 fn format_quoted_csv(paths: &[PathBuf]) -> String {
     paths
         .iter()
@@ -799,35 +820,24 @@ fn format_quoted_csv(paths: &[PathBuf]) -> String {
         .join(", ")
 }
 
-#[cfg(any(target_os = "linux", target_os = "windows", test))]
-fn parse_selection_indices(input: &str, item_count: usize) -> Result<Vec<usize>, String> {
-    let mut indices = Vec::new();
-    for part in input.split(',') {
-        let value = part
-            .trim()
-            .parse::<usize>()
-            .map_err(|_| format!("Invalid screenshot number: '{}'.", part.trim()))?;
-        if value == 0 || value > item_count {
-            return Err(format!(
-                "Screenshot number {value} is outside the valid range 1-{item_count}."
-            ));
-        }
-        let index = value - 1;
-        if indices.contains(&index) {
-            return Err(format!(
-                "Screenshot number {value} was selected more than once."
-            ));
-        }
-        indices.push(index);
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
+fn rename_screenshot(state: &mut InteractiveState, path: PathBuf, name: String) {
+    let mut file_name = std::ffi::OsString::from(name);
+    if let Some(ext) = path.extension() {
+        file_name.push(".");
+        file_name.push(ext);
     }
-
-    if indices.is_empty() {
-        return Err("Select at least one screenshot.".to_string());
+    let new_path = path.with_file_name(file_name);
+    match fs::rename(&path, &new_path) {
+        Ok(()) => {
+            state.replace_path(&path, new_path.clone());
+            state.status = Some(format!("Renamed to: {}", display_name(&new_path)));
+        }
+        Err(err) => state.status = Some(format!("Rename failed: {err}")),
     }
-    Ok(indices)
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Key {
     Up,
@@ -836,48 +846,84 @@ enum Key {
     PageDown,
     Home,
     End,
+    Tab,
+    Backspace,
     Char(char),
     Ctrl(char),
     Enter,
     Esc,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 #[derive(Debug, PartialEq, Eq)]
 enum InteractiveAction {
     None,
     Confirm(Vec<PathBuf>),
     Delete(Vec<PathBuf>),
-    View(PathBuf),
+    Open(PathBuf),
+    Rename(PathBuf, String),
     Cancel,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 #[derive(Debug)]
 struct InteractiveState {
     items: Vec<PathBuf>,
+    all_items: Vec<PathBuf>,
+    search_query: String,
+    search_mode: bool,
+    pending_g: bool,
     cursor: usize,
     scroll: usize,
     selected: Vec<PathBuf>,
-    pending_g: bool,
     status: Option<String>,
+    rename_path: Option<PathBuf>,
+    rename_name: String,
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 impl InteractiveState {
     fn new(items: Vec<PathBuf>) -> Self {
         Self {
+            all_items: items.clone(),
             items,
+            search_query: String::new(),
+            search_mode: false,
+            pending_g: false,
             cursor: 0,
             scroll: 0,
             selected: Vec::new(),
-            pending_g: false,
             status: None,
+            rename_path: None,
+            rename_name: String::new(),
         }
     }
 
     fn is_selected(&self, path: &Path) -> bool {
         self.selected.iter().any(|p| p == path)
+    }
+
+    fn apply_search(&mut self) {
+        let query = self.search_query.to_lowercase();
+        self.items = if query.is_empty() {
+            self.all_items.clone()
+        } else {
+            self.all_items
+                .iter()
+                .filter(|path| {
+                    let name = display_name(path).to_lowercase();
+                    let mut chars = name.chars();
+                    query.chars().all(|needle| chars.any(|ch| ch == needle))
+                })
+                .cloned()
+                .collect()
+        };
+        self.cursor = 0;
+        self.scroll = 0;
+    }
+
+    fn set_search_mode(&mut self, enabled: bool) {
+        self.search_mode = enabled;
     }
 
     fn move_cursor(&mut self, delta: isize) {
@@ -941,6 +987,7 @@ impl InteractiveState {
     }
 
     fn remove_paths(&mut self, removed: &[PathBuf]) {
+        self.all_items.retain(|p| !removed.iter().any(|r| r == p));
         self.items.retain(|p| !removed.iter().any(|r| r == p));
         self.selected.retain(|p| !removed.iter().any(|r| r == p));
         if self.items.is_empty() {
@@ -951,17 +998,120 @@ impl InteractiveState {
         }
     }
 
+    fn replace_path(&mut self, old: &Path, new: PathBuf) {
+        for path in &mut self.all_items {
+            if path == old {
+                *path = new.clone();
+            }
+        }
+        for path in &mut self.items {
+            if path == old {
+                *path = new.clone();
+            }
+        }
+        for path in &mut self.selected {
+            if path == old {
+                *path = new.clone();
+            }
+        }
+    }
+
     fn handle_key(&mut self, key: Key, list_height: usize) -> InteractiveAction {
+        if let Some(path) = self.rename_path.clone() {
+            return match key {
+                Key::Esc => {
+                    self.rename_path = None;
+                    self.rename_name.clear();
+                    InteractiveAction::None
+                }
+                Key::Enter => {
+                    self.rename_path = None;
+                    let name = std::mem::take(&mut self.rename_name);
+                    if name.is_empty() {
+                        InteractiveAction::None
+                    } else {
+                        InteractiveAction::Rename(path, name)
+                    }
+                }
+                Key::Backspace => {
+                    self.rename_name.pop();
+                    InteractiveAction::None
+                }
+                Key::Char(ch) if !ch.is_control() && ch != '/' && ch != '\\' => {
+                    self.rename_name.push(ch);
+                    InteractiveAction::None
+                }
+                _ => InteractiveAction::None,
+            };
+        }
         let half_page = (list_height / 2).max(1) as isize;
+        if self.search_mode {
+            return match key {
+                Key::Char('/') => {
+                    self.set_search_mode(false);
+                    InteractiveAction::None
+                }
+                Key::Esc => {
+                    self.search_query.clear();
+                    self.apply_search();
+                    self.set_search_mode(false);
+                    InteractiveAction::None
+                }
+                Key::Backspace => {
+                    self.search_query.pop();
+                    self.apply_search();
+                    InteractiveAction::None
+                }
+                Key::Up | Key::Ctrl('k') | Key::Ctrl('p') => {
+                    self.move_cursor(-1);
+                    InteractiveAction::None
+                }
+                Key::Down | Key::Ctrl('j') | Key::Ctrl('n') => {
+                    self.move_cursor(1);
+                    InteractiveAction::None
+                }
+                Key::PageUp | Key::Ctrl('u') => {
+                    self.move_cursor(-half_page);
+                    InteractiveAction::None
+                }
+                Key::PageDown | Key::Ctrl('d') => {
+                    self.move_cursor(half_page);
+                    InteractiveAction::None
+                }
+                Key::Tab => {
+                    self.toggle_current();
+                    InteractiveAction::None
+                }
+                Key::Enter => {
+                    let targets = self.action_targets();
+                    if targets.is_empty() {
+                        InteractiveAction::None
+                    } else {
+                        InteractiveAction::Confirm(targets)
+                    }
+                }
+                Key::Ctrl('c') => InteractiveAction::Cancel,
+                Key::Char(ch) => {
+                    self.search_query.push(ch);
+                    self.apply_search();
+                    InteractiveAction::None
+                }
+                _ => InteractiveAction::None,
+            };
+        }
+
         let was_pending_g = self.pending_g;
         self.pending_g = false;
-
         let action = match key {
-            Key::Up | Key::Char('k') | Key::Ctrl('p') => {
+            Key::Char('/') => {
+                self.set_search_mode(true);
+                InteractiveAction::None
+            }
+            Key::Up | Key::Char('k') | Key::Ctrl('k') | Key::Ctrl('p') => {
                 self.move_cursor(-1);
                 InteractiveAction::None
             }
-            Key::Down | Key::Char('j') | Key::Ctrl('n') => {
+            Key::Down | Key::Char('j') | Key::Ctrl('j') | Key::Ctrl('n') => {
                 self.move_cursor(1);
                 InteractiveAction::None
             }
@@ -977,7 +1127,7 @@ impl InteractiveState {
                 self.cursor = 0;
                 InteractiveAction::None
             }
-            Key::End | Key::Char('G') => {
+            Key::End => {
                 if !self.items.is_empty() {
                     self.cursor = self.items.len() - 1;
                 }
@@ -991,15 +1141,33 @@ impl InteractiveState {
                 }
                 InteractiveAction::None
             }
+            Key::Char('G') => {
+                if !self.items.is_empty() {
+                    self.cursor = self.items.len() - 1;
+                }
+                InteractiveAction::None
+            }
+            Key::Tab => {
+                self.toggle_current();
+                InteractiveAction::None
+            }
             Key::Char(' ') => {
                 self.toggle_current();
                 InteractiveAction::None
             }
-            Key::Char('v') => match self.view_target() {
-                Some(path) => InteractiveAction::View(path),
+            Key::Char('o') => match self.view_target() {
+                Some(path) => InteractiveAction::Open(path),
                 None => InteractiveAction::None,
             },
-            Key::Char('d') => {
+            Key::Char('r') => match self.items.get(self.cursor).cloned() {
+                Some(path) => {
+                    self.rename_path = Some(path.clone());
+                    self.rename_name.clear();
+                    InteractiveAction::None
+                }
+                None => InteractiveAction::None,
+            },
+            Key::Char('d') | Key::Ctrl('r') => {
                 let targets = self.action_targets();
                 if targets.is_empty() {
                     InteractiveAction::None
@@ -1031,7 +1199,7 @@ fn display_name(path: &Path) -> String {
         .to_string()
 }
 
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux", test))]
 fn truncate_to_chars(s: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
@@ -1209,6 +1377,8 @@ mod tty {
 
             match b {
                 b'\r' | b'\n' => Ok(Key::Enter),
+                b'\t' => Ok(Key::Tab),
+                0x08 | 0x7f => Ok(Key::Backspace),
                 0x1b => {
                     let Some(next) = self.read_byte_timeout(25)? else {
                         return Ok(Key::Esc);
@@ -1284,7 +1454,19 @@ mod tty {
                     let is_selected = state.is_selected(path);
                     let is_last = state.selected.last().map(|p| p == path).unwrap_or(false);
 
-                    let name = truncate_to_chars(&display_name(path), cols.saturating_sub(6));
+                    let shown_name = if state.rename_path.as_ref() == Some(path) {
+                        format!(
+                            "{}{}",
+                            state.rename_name,
+                            path.extension()
+                                .and_then(std::ffi::OsStr::to_str)
+                                .map(|ext| format!(".{ext}"))
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        display_name(path)
+                    };
+                    let name = truncate_to_chars(&shown_name, cols.saturating_sub(6));
                     let marker = if is_cursor { "> " } else { "  " };
                     let check = if is_last && state.selected.len() > 1 {
                         "[*] "
@@ -1321,15 +1503,24 @@ mod tty {
                 buf.push_str("\r\n");
             }
 
-            let status_text = state.status.as_deref().unwrap_or("");
+            let status_text = if state.rename_path.is_some() {
+                "Type new name · Enter save · Esc cancel".to_string()
+            } else if !state.search_query.is_empty() {
+                format!("Search: {}", state.search_query)
+            } else if state.search_mode {
+                "Search: ".to_string()
+            } else {
+                state.status.as_deref().unwrap_or("").to_string()
+            };
             if !status_text.is_empty() {
                 buf.push_str("\x1b[33m");
-                buf.push_str(&truncate_to_chars(status_text, cols));
+                buf.push_str(&truncate_to_chars(&status_text, cols));
                 buf.push_str("\x1b[0m");
             }
             buf.push_str("\r\n");
 
-            let help = "j/k move · gg/G top/bottom · space select · v view · d trash · enter copy · q quit";
+            let help =
+                "j/k move · / search · space select · o annotate · r rename · d trash · enter copy file name · q quit";
             buf.push_str("\x1b[2m");
             buf.push_str(&truncate_to_chars(help, cols));
             buf.push_str("\x1b[0m");
@@ -1383,7 +1574,7 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
             InteractiveAction::None => {}
             InteractiveAction::Cancel => break None,
             InteractiveAction::Confirm(targets) => break Some(targets),
-            InteractiveAction::View(path) => match open_in_preview(&path) {
+            InteractiveAction::Open(path) => match open_with_default_app(&path) {
                 Ok(()) => {
                     state.status = Some(format!("Opened: {}", display_name(&path)));
                 }
@@ -1391,6 +1582,7 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
                     state.status = Some(format!("Error: {err}"));
                 }
             },
+            InteractiveAction::Rename(path, name) => rename_screenshot(&mut state, path, name),
             InteractiveAction::Delete(targets) => match trash_files(&targets) {
                 Ok(()) => {
                     let count = targets.len();
@@ -1430,137 +1622,184 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
     }
 }
 
-#[cfg(target_os = "windows")]
-enum FzfResult {
-    Unavailable,
-    Cancelled,
-    Selected { key: String, paths: Vec<PathBuf> },
-}
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+mod crossterm_tty {
+    use std::io::{self, Write};
 
-#[cfg(target_os = "windows")]
-fn parse_fzf_output(output: &str, items: &[PathBuf]) -> Result<(String, Vec<PathBuf>), String> {
-    let mut lines = output.lines();
-    let key = lines.next().unwrap_or_default().trim_end_matches('\r');
-    let mut paths = Vec::new();
-
-    for selected_name in lines {
-        let selected_name = selected_name.trim_end_matches('\r');
-        let path = items
-            .iter()
-            .find(|path| display_name(path) == selected_name)
-            .ok_or_else(|| format!("fzf returned an unknown screenshot: {selected_name}"))?;
-        paths.push(path.clone());
-    }
-
-    Ok((key.to_string(), paths))
-}
-
-#[cfg(target_os = "windows")]
-fn run_fzf_picker(items: &[PathBuf]) -> Result<FzfResult, String> {
-    let mut child = match Command::new("fzf")
-        .args([
-            "--multi",
-            "--expect=d,v,q",
-            "--bind=j:down,k:up,space:toggle+down,tab:toggle+down",
-            "--bind=ctrl-a:select-all,ctrl-u:deselect-all",
-            "--prompt=Screenshots> ",
-            "--header=J/K: move | Space/Tab: select | Enter: copy | V: view | D: recycle | Q: quit",
-            "--layout=reverse",
-            "--border",
-        ])
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit())
-        .spawn()
-    {
-        Ok(child) => child,
-        Err(err) if err.kind() == io::ErrorKind::NotFound => {
-            return Ok(FzfResult::Unavailable);
-        }
-        Err(err) => return Err(format!("Failed to start fzf: {err}")),
+    use crossterm::cursor::{Hide, Show};
+    use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
+    use crossterm::execute;
+    use crossterm::terminal::{
+        self, disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen,
     };
 
-    let input = items
-        .iter()
-        .map(|path| display_name(path))
-        .collect::<Vec<_>>()
-        .join("\n");
-    if let Some(mut stdin) = child.stdin.take() {
-        if let Err(err) = stdin.write_all(input.as_bytes()) {
-            let _ = child.kill();
-            let _ = child.wait();
-            return Err(format!("Failed to send screenshots to fzf: {err}"));
-        }
+    use super::{display_name, truncate_to_chars, InteractiveState, Key};
+
+    pub struct Tty {
+        writer: io::Stderr,
     }
 
-    let output = child
-        .wait_with_output()
-        .map_err(|err| format!("Failed to read fzf output: {err}"))?;
-    match output.status.code() {
-        Some(130) | Some(1) => return Ok(FzfResult::Cancelled),
-        Some(0) => {}
-        _ => {
-            return Err(format!(
-                "fzf failed: {}",
-                String::from_utf8_lossy(&output.stderr).trim()
+    impl Tty {
+        pub fn open() -> Result<Self, String> {
+            enable_raw_mode()
+                .map_err(|err| format!("Interactive mode requires a terminal: {err}"))?;
+
+            let mut writer = io::stderr();
+            if let Err(err) = execute!(writer, EnterAlternateScreen, Hide) {
+                let _ = disable_raw_mode();
+                return Err(format!("Failed to initialize interactive terminal: {err}"));
+            }
+            Ok(Self { writer })
+        }
+
+        pub fn size(&self) -> (usize, usize) {
+            terminal::size()
+                .map(|(cols, rows)| (rows as usize, cols as usize))
+                .unwrap_or((24, 80))
+        }
+
+        pub fn read_key(&mut self) -> io::Result<Key> {
+            loop {
+                let Event::Key(event) = event::read()? else {
+                    continue;
+                };
+                if event.kind == KeyEventKind::Release {
+                    continue;
+                }
+
+                let key = match event.code {
+                    KeyCode::Up => Key::Up,
+                    KeyCode::Down => Key::Down,
+                    KeyCode::PageUp => Key::PageUp,
+                    KeyCode::PageDown => Key::PageDown,
+                    KeyCode::Home => Key::Home,
+                    KeyCode::End => Key::End,
+                    KeyCode::Tab | KeyCode::BackTab => Key::Tab,
+                    KeyCode::Backspace => Key::Backspace,
+                    KeyCode::Enter => Key::Enter,
+                    KeyCode::Esc => Key::Esc,
+                    KeyCode::Char(ch) if event.modifiers.contains(KeyModifiers::CONTROL) => {
+                        Key::Ctrl(ch.to_ascii_lowercase())
+                    }
+                    KeyCode::Char(ch) => Key::Char(ch),
+                    _ => continue,
+                };
+                return Ok(key);
+            }
+        }
+
+        pub fn render(
+            &mut self,
+            state: &mut InteractiveState,
+            dir_display: &str,
+        ) -> io::Result<()> {
+            let (rows, cols) = self.size();
+            let list_height = rows.saturating_sub(3).max(1);
+            state.ensure_visible(list_height);
+
+            let mut buf = String::with_capacity(2048);
+            buf.push_str("\x1b[H\x1b[2J");
+
+            let header = format!(
+                "scrnshrt -i  {}  ({} total, {} selected)",
+                dir_display,
+                state.items.len(),
+                state.selected.len()
+            );
+            buf.push_str("\x1b[1;36m");
+            buf.push_str(&truncate_to_chars(&header, cols));
+            buf.push_str("\x1b[0m\r\n");
+
+            let end = (state.scroll + list_height).min(state.items.len());
+            for row_offset in 0..list_height {
+                let idx = state.scroll + row_offset;
+                if idx < end {
+                    let path = &state.items[idx];
+                    let is_cursor = idx == state.cursor;
+                    let is_selected = state.is_selected(path);
+                    let is_last = state.selected.last().is_some_and(|p| p == path);
+                    let shown_name = if state.rename_path.as_ref() == Some(path) {
+                        format!(
+                            "{}{}",
+                            state.rename_name,
+                            path.extension()
+                                .and_then(std::ffi::OsStr::to_str)
+                                .map(|ext| format!(".{ext}"))
+                                .unwrap_or_default()
+                        )
+                    } else {
+                        display_name(path)
+                    };
+                    let name = truncate_to_chars(&shown_name, cols.saturating_sub(6));
+                    let marker = if is_cursor { "> " } else { "  " };
+                    let check = if is_last && state.selected.len() > 1 {
+                        "[*] "
+                    } else if is_selected {
+                        "[x] "
+                    } else {
+                        "[ ] "
+                    };
+
+                    if is_cursor {
+                        buf.push_str("\x1b[1;36m");
+                        buf.push_str(marker);
+                        if is_selected {
+                            buf.push_str("\x1b[1;32m");
+                        }
+                        buf.push_str(check);
+                        buf.push_str("\x1b[0;1m");
+                        buf.push_str(&name);
+                        buf.push_str("\x1b[0m");
+                    } else {
+                        buf.push_str(marker);
+                        if is_selected {
+                            buf.push_str("\x1b[32m");
+                        } else {
+                            buf.push_str("\x1b[2m");
+                        }
+                        buf.push_str(check);
+                        buf.push_str("\x1b[0m");
+                        buf.push_str(&name);
+                    }
+                }
+                buf.push_str("\r\n");
+            }
+
+            let status_text = if state.rename_path.is_some() {
+                "Type new name · Enter save · Esc cancel".to_string()
+            } else if !state.search_query.is_empty() || state.search_mode {
+                format!("Search: {}", state.search_query)
+            } else {
+                state.status.as_deref().unwrap_or("").to_string()
+            };
+            if !status_text.is_empty() {
+                buf.push_str("\x1b[33m");
+                buf.push_str(&truncate_to_chars(&status_text, cols));
+                buf.push_str("\x1b[0m");
+            }
+            buf.push_str("\r\n");
+            buf.push_str("\x1b[2m");
+            buf.push_str(&truncate_to_chars(
+                "j/k move · / search · space select · o annotate · r rename · d trash · enter copy file name · q quit",
+                cols,
             ));
+            buf.push_str("\x1b[0m");
+
+            self.writer.write_all(buf.as_bytes())?;
+            self.writer.flush()
         }
     }
 
-    let output = String::from_utf8(output.stdout)
-        .map_err(|err| format!("fzf returned invalid UTF-8 output: {err}"))?;
-    let (key, paths) = parse_fzf_output(&output, items)?;
-    if paths.is_empty() {
-        return Ok(FzfResult::Cancelled);
-    }
-    Ok(FzfResult::Selected { key, paths })
-}
-
-#[cfg(target_os = "windows")]
-fn run_fzf_interactive(
-    config: &ScreencaptureConfig,
-    mut items: Vec<PathBuf>,
-) -> Result<Option<i32>, String> {
-    loop {
-        match run_fzf_picker(&items)? {
-            FzfResult::Unavailable => return Ok(None),
-            FzfResult::Cancelled => return Ok(Some(130)),
-            FzfResult::Selected { key, .. } if key == "q" => return Ok(Some(130)),
-            FzfResult::Selected { key, paths } if key.is_empty() => {
-                let formatted = format_quoted_csv(&paths);
-                copy_to_pasteboard(&formatted)?;
-                println!("{formatted}");
-                return Ok(Some(0));
-            }
-            FzfResult::Selected { key, paths } if key == "v" => {
-                if let Some(path) = paths.first() {
-                    open_in_preview(path)?;
-                }
-            }
-            FzfResult::Selected { key, paths } if key == "d" => {
-                trash_files(&paths)?;
-                items = find_screenshots(config, has_screenshot_xattr)?;
-                if items.is_empty() {
-                    eprintln!(
-                        "Moved {} screenshot(s) to the Recycle Bin. No screenshot files left in '{}'.",
-                        paths.len(),
-                        config.location.display()
-                    );
-                    return Ok(Some(0));
-                }
-            }
-            FzfResult::Selected { key, .. } => {
-                return Err(format!("fzf returned an unexpected action: {key}"));
-            }
+    impl Drop for Tty {
+        fn drop(&mut self) {
+            let _ = execute!(self.writer, Show, LeaveAlternateScreen);
+            let _ = disable_raw_mode();
         }
     }
 }
 
-#[cfg(target_os = "windows")]
-fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
-    use std::fs::OpenOptions;
-    use std::io::{BufRead, BufReader};
-
+#[cfg(any(target_os = "windows", target_os = "linux"))]
+fn run_crossterm_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
     let screenshots = find_screenshots(config, has_screenshot_xattr)?;
     if screenshots.is_empty() {
         eprintln!(
@@ -1570,214 +1809,71 @@ fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
         return Ok(1);
     }
 
-    if let Some(code) = run_fzf_interactive(config, screenshots.clone())? {
-        return Ok(code);
-    }
+    let dir_display = fs::canonicalize(&config.location)
+        .unwrap_or_else(|_| config.location.clone())
+        .display()
+        .to_string();
+    let mut state = InteractiveState::new(screenshots);
+    let mut terminal = crossterm_tty::Tty::open()?;
 
-    let console_in = OpenOptions::new()
-        .read(true)
-        .open("CONIN$")
-        .map_err(|err| format!("Interactive mode requires a Windows console: {err}"))?;
-    let mut input = BufReader::new(console_in);
-    let console_out = OpenOptions::new()
-        .write(true)
-        .open("CONOUT$")
-        .map_err(|err| format!("Interactive mode requires a Windows console: {err}"))?;
-    let mut items = screenshots;
+    let outcome = loop {
+        terminal
+            .render(&mut state, &dir_display)
+            .map_err(|err| format!("Failed to draw interactive UI: {err}"))?;
+        let (rows, _) = terminal.size();
+        let list_height = rows.saturating_sub(3).max(1);
+        let key = terminal
+            .read_key()
+            .map_err(|err| format!("Failed to read key input: {err}"))?;
 
-    loop {
-        write_console(
-            &console_out,
-            &format!("\r\nScreenshots in {}:\r\n", config.location.display()),
-        )
-        .map_err(|err| format!("Failed to write to the Windows console: {err}"))?;
-        for (index, path) in items.iter().enumerate() {
-            write_console(
-                &console_out,
-                &format!("  {}. {}\r\n", index + 1, display_name(path)),
-            )
-            .map_err(|err| format!("Failed to write to the Windows console: {err}"))?;
-        }
-        write_console(
-            &console_out,
-            "Enter number(s) to copy, 'v N' to open, 'd N[,N]' to recycle, or 'q' to quit: ",
-        )
-        .map_err(|err| format!("Failed to write to the Windows console: {err}"))?;
-
-        let mut line = String::new();
-        if input
-            .read_line(&mut line)
-            .map_err(|err| format!("Failed to read from the Windows console: {err}"))?
-            == 0
-        {
-            return Ok(130);
-        }
-
-        let line = line.trim();
-        if line.eq_ignore_ascii_case("q") {
-            return Ok(130);
-        }
-
-        let (command, selection) = line
-            .split_once(char::is_whitespace)
-            .map(|(command, selection)| (command, selection.trim()))
-            .unwrap_or(("", line));
-        if command.eq_ignore_ascii_case("v") || command.eq_ignore_ascii_case("d") {
-            let indices = match parse_selection_indices(selection, items.len()) {
-                Ok(indices) => indices,
-                Err(err) => {
-                    write_console(&console_out, &format!("{err}\r\n"))
-                        .map_err(|write_err| format!("Failed to write to console: {write_err}"))?;
-                    continue;
-                }
-            };
-            let targets: Vec<PathBuf> = indices
-                .into_iter()
-                .map(|index| items[index].clone())
-                .collect();
-
-            if command.eq_ignore_ascii_case("v") {
-                if targets.len() != 1 {
-                    write_console(&console_out, "Choose one screenshot to open.\r\n")
-                        .map_err(|err| format!("Failed to write to console: {err}"))?;
-                } else if let Err(err) = open_in_preview(&targets[0]) {
-                    write_console(&console_out, &format!("{err}\r\n"))
-                        .map_err(|write_err| format!("Failed to write to console: {write_err}"))?;
-                }
-            } else {
-                match trash_files(&targets) {
-                    Ok(()) => {
-                        items.retain(|path| !targets.contains(path));
-                        if items.is_empty() {
-                            return Ok(0);
-                        }
+        match state.handle_key(key, list_height) {
+            InteractiveAction::None => {}
+            InteractiveAction::Cancel => break None,
+            InteractiveAction::Confirm(targets) => break Some(targets),
+            InteractiveAction::Open(path) => match open_with_default_app(&path) {
+                Ok(()) => state.status = Some(format!("Opened: {}", display_name(&path))),
+                Err(err) => state.status = Some(format!("Error: {err}")),
+            },
+            InteractiveAction::Rename(path, name) => rename_screenshot(&mut state, path, name),
+            InteractiveAction::Delete(targets) => match trash_files(&targets) {
+                Ok(()) => {
+                    let count = targets.len();
+                    let trash_name = if cfg!(target_os = "windows") {
+                        "Recycle Bin"
+                    } else {
+                        "Trash"
+                    };
+                    state.remove_paths(&targets);
+                    if state.items.is_empty() {
+                        drop(terminal);
+                        eprintln!(
+                            "Moved {count} screenshot(s) to {trash_name}. No screenshot files left in '{}'.",
+                            config.location.display()
+                        );
+                        return Ok(0);
                     }
-                    Err(err) => write_console(&console_out, &format!("{err}\r\n"))
-                        .map_err(|write_err| format!("Failed to write to console: {write_err}"))?,
+                    state.status = Some(format!("Moved {count} screenshot(s) to {trash_name}."));
                 }
-            }
-            continue;
+                Err(err) => state.status = Some(format!("Error: {err}")),
+            },
         }
+    };
 
-        let indices = if line.is_empty() {
-            vec![0]
-        } else {
-            match parse_selection_indices(line, items.len()) {
-                Ok(indices) => indices,
-                Err(err) => {
-                    write_console(&console_out, &format!("{err}\r\n"))
-                        .map_err(|write_err| format!("Failed to write to console: {write_err}"))?;
-                    continue;
-                }
-            }
-        };
-        let targets: Vec<PathBuf> = indices
-            .into_iter()
-            .map(|index| items[index].clone())
-            .collect();
-        let formatted = format_quoted_csv(&targets);
-        copy_to_pasteboard(&formatted)?;
-        println!("{formatted}");
-        return Ok(0);
+    drop(terminal);
+    match outcome {
+        Some(targets) => {
+            let formatted = format_quoted_csv(&targets);
+            copy_to_pasteboard(&formatted)?;
+            println!("{formatted}");
+            Ok(0)
+        }
+        None => Ok(130),
     }
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "windows", target_os = "linux"))]
 fn run_interactive(config: &ScreencaptureConfig) -> Result<i32, String> {
-    use std::io::BufRead;
-
-    let mut items = find_screenshots(config, has_screenshot_xattr)?;
-    if items.is_empty() {
-        eprintln!(
-            "No screenshot files found in '{}'.",
-            config.location.display()
-        );
-        return Ok(1);
-    }
-
-    let stdin = io::stdin();
-    let mut input = stdin.lock();
-    loop {
-        eprintln!("\nScreenshots in {}:", config.location.display());
-        for (index, path) in items.iter().enumerate() {
-            eprintln!("  {}. {}", index + 1, display_name(path));
-        }
-        eprint!("Enter number(s) to copy, 'v N' to open, 'd N[,N]' to trash, or 'q' to quit: ");
-        io::stderr()
-            .flush()
-            .map_err(|err| format!("Failed to write interactive prompt: {err}"))?;
-
-        let mut line = String::new();
-        if input
-            .read_line(&mut line)
-            .map_err(|err| format!("Failed to read interactive input: {err}"))?
-            == 0
-        {
-            return Ok(130);
-        }
-
-        let line = line.trim();
-        if line.eq_ignore_ascii_case("q") {
-            return Ok(130);
-        }
-
-        let (command, selection) = line
-            .split_once(char::is_whitespace)
-            .map(|(command, selection)| (command, selection.trim()))
-            .unwrap_or(("", line));
-        if command.eq_ignore_ascii_case("v") || command.eq_ignore_ascii_case("d") {
-            let indices = match parse_selection_indices(selection, items.len()) {
-                Ok(indices) => indices,
-                Err(err) => {
-                    eprintln!("{err}");
-                    continue;
-                }
-            };
-            let targets: Vec<PathBuf> = indices
-                .into_iter()
-                .map(|index| items[index].clone())
-                .collect();
-
-            if command.eq_ignore_ascii_case("v") {
-                if targets.len() != 1 {
-                    eprintln!("Choose one screenshot to open.");
-                } else if let Err(err) = open_in_preview(&targets[0]) {
-                    eprintln!("{err}");
-                }
-            } else {
-                trash_files(&targets)?;
-                items = find_screenshots(config, has_screenshot_xattr)?;
-                if items.is_empty() {
-                    eprintln!(
-                        "No screenshot files left in '{}'.",
-                        config.location.display()
-                    );
-                    return Ok(0);
-                }
-            }
-            continue;
-        }
-
-        let indices = if line.is_empty() {
-            vec![0]
-        } else {
-            match parse_selection_indices(line, items.len()) {
-                Ok(indices) => indices,
-                Err(err) => {
-                    eprintln!("{err}");
-                    continue;
-                }
-            }
-        };
-        let targets: Vec<PathBuf> = indices
-            .into_iter()
-            .map(|index| items[index].clone())
-            .collect();
-        let formatted = format_quoted_csv(&targets);
-        copy_to_pasteboard(&formatted)?;
-        println!("{formatted}");
-        return Ok(0);
-    }
+    run_crossterm_interactive(config)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
@@ -1930,6 +2026,21 @@ mod tests {
 
     #[cfg(target_os = "macos")]
     #[test]
+    fn finder_trash_preserves_screenshot_unicode_filename() {
+        let path =
+            Path::new("/Users/qingyun/Desktop/Screenshot 2026-12-19 at 9.01.47\u{202F}PM.png");
+        let command = finder_trash_command(path);
+        let args: Vec<_> = command.get_args().collect();
+
+        assert_eq!(command.get_program(), OsStr::new("/usr/bin/osascript"));
+        assert_eq!(args[0], OsStr::new("-e"));
+        assert!(args[1].to_string_lossy().contains("Finder"));
+        assert_eq!(args[2], path.as_os_str());
+        assert!(args[2].to_string_lossy().contains('\u{202F}'));
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
     fn interactive_vim_navigation_and_selection() {
         let items = vec![
             PathBuf::from("/d/1.png"),
@@ -1939,7 +2050,7 @@ mod tests {
         ];
         let mut state = InteractiveState::new(items.clone());
 
-        // Move down with j, select item 2, jump to bottom with G, select item 4.
+        // j moves down; Space selects item 2 and advances.
         assert_eq!(state.handle_key(Key::Char('j'), 2), InteractiveAction::None);
         assert_eq!(state.cursor, 1);
         state.handle_key(Key::Char(' '), 2);
@@ -1952,14 +2063,14 @@ mod tests {
         state.handle_key(Key::Char(' '), 2);
         assert_eq!(state.selected, vec![items[1].clone(), items[3].clone()]);
 
-        // 'v' targets the most recently selected item (item 4), even after moving away.
+        // o targets the most recently selected item (item 4), even after moving away.
         state.handle_key(Key::Char('g'), 2);
         state.handle_key(Key::Char('g'), 2);
         assert_eq!(state.cursor, 0);
         assert_eq!(state.scroll, 0);
         assert_eq!(
-            state.handle_key(Key::Char('v'), 2),
-            InteractiveAction::View(items[3].clone())
+            state.handle_key(Key::Char('o'), 2),
+            InteractiveAction::Open(items[3].clone())
         );
 
         // Enter confirms all selected items in selection order.
@@ -1968,7 +2079,7 @@ mod tests {
             InteractiveAction::Confirm(vec![items[1].clone(), items[3].clone()])
         );
 
-        // Pressing 'd' with selections targets all selected items and clamps cursor on removal.
+        // d with selections targets all selected items and clamps cursor on removal.
         assert_eq!(
             state.handle_key(Key::Char('d'), 2),
             InteractiveAction::Delete(vec![items[1].clone(), items[3].clone()])
@@ -1977,11 +2088,11 @@ mod tests {
         assert_eq!(state.items, vec![items[0].clone(), items[2].clone()]);
         assert!(state.selected.is_empty());
 
-        // With nothing selected, 'v', 'd', and Enter fall back to the highlighted item.
+        // With nothing selected, o/d and Enter fall back to the highlighted item.
         state.handle_key(Key::Char('k'), 2);
         assert_eq!(
-            state.handle_key(Key::Char('v'), 2),
-            InteractiveAction::View(items[0].clone())
+            state.handle_key(Key::Char('o'), 2),
+            InteractiveAction::Open(items[0].clone())
         );
         assert_eq!(
             state.handle_key(Key::Char('d'), 2),
@@ -1992,19 +2103,41 @@ mod tests {
             InteractiveAction::Confirm(vec![items[0].clone()])
         );
 
-        // Cancel keys.
+        // Cancel key.
         assert_eq!(
             state.handle_key(Key::Char('q'), 2),
             InteractiveAction::Cancel
         );
-        assert_eq!(state.handle_key(Key::Esc, 2), InteractiveAction::Cancel);
         assert_eq!(
             state.handle_key(Key::Ctrl('c'), 2),
             InteractiveAction::Cancel
         );
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
+    #[test]
+    fn escape_cancels_inline_rename_and_keeps_picker_open() {
+        let original = PathBuf::from("/d/Screenshot 1.png");
+        let mut state = InteractiveState::new(vec![original.clone()]);
+
+        assert_eq!(state.handle_key(Key::Char('r'), 5), InteractiveAction::None);
+        assert_eq!(state.handle_key(Key::Char('n'), 5), InteractiveAction::None);
+        assert_eq!(state.handle_key(Key::Char('e'), 5), InteractiveAction::None);
+        assert_eq!(state.rename_name, "ne");
+
+        assert_eq!(state.handle_key(Key::Esc, 5), InteractiveAction::None);
+        assert!(state.rename_path.is_none());
+        assert!(state.rename_name.is_empty());
+        assert_eq!(state.items, vec![original.clone()]);
+
+        // A subsequent picker command is handled normally after the single Esc.
+        assert_eq!(
+            state.handle_key(Key::Char('q'), 5),
+            InteractiveAction::Cancel
+        );
+    }
+
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
     fn interactive_toggle_deselect_updates_last_selected() {
         let items = vec![
@@ -2026,9 +2159,9 @@ mod tests {
         assert_eq!(state.view_target(), Some(items[0].clone()));
     }
 
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
     #[test]
-    fn interactive_half_page_and_pending_g_reset() {
+    fn interactive_search_and_half_page() {
         let items: Vec<PathBuf> = (0..10)
             .map(|i| PathBuf::from(format!("/d/{i}.png")))
             .collect();
@@ -2039,16 +2172,29 @@ mod tests {
         state.handle_key(Key::Ctrl('u'), 6);
         assert_eq!(state.cursor, 0);
 
-        // A single 'g' followed by 'j' cancels pending_g instead of jumping to 0.
-        state.handle_key(Key::Char('G'), 6);
-        assert_eq!(state.cursor, 9);
-        state.handle_key(Key::Char('g'), 6);
-        state.handle_key(Key::Char('k'), 6);
-        assert_eq!(state.cursor, 8);
-        state.handle_key(Key::Char('g'), 6);
-        assert_eq!(state.cursor, 8); // pending_g was cleared by 'k'
-        state.handle_key(Key::Char('g'), 6);
-        assert_eq!(state.cursor, 0);
+        assert_eq!(state.handle_key(Key::Char('/'), 6), InteractiveAction::None);
+        assert!(state.search_mode);
+        state.handle_key(Key::Char('j'), 6);
+        state.handle_key(Key::Char('p'), 6);
+        assert_eq!(state.search_query, "jp");
+        assert!(state.items.is_empty());
+        assert_eq!(state.handle_key(Key::Enter, 6), InteractiveAction::None);
+        state.handle_key(Key::Backspace, 6);
+        assert_eq!(state.search_query, "j");
+        assert_eq!(state.items.len(), 0);
+
+        assert_eq!(state.handle_key(Key::Char('/'), 6), InteractiveAction::None);
+        assert!(!state.search_mode);
+        assert_eq!(state.search_query, "j");
+        assert!(state.items.is_empty());
+        assert_eq!(state.handle_key(Key::Char('/'), 6), InteractiveAction::None);
+        assert!(state.search_mode);
+        assert_eq!(state.search_query, "j");
+
+        state.handle_key(Key::Esc, 6);
+        assert_eq!(state.search_query, "");
+        assert_eq!(state.items.len(), 10);
+        assert!(!state.search_mode);
     }
 
     #[cfg(target_os = "macos")]
@@ -2131,30 +2277,6 @@ mod tests {
         assert!(has_supported_extension(Path::new("a.heic"), None));
         assert!(has_supported_extension(Path::new("a.webp"), Some("webp")));
         assert!(!has_supported_extension(Path::new("notes.txt"), None));
-    }
-
-    #[test]
-    fn parses_interactive_screenshot_numbers() {
-        assert_eq!(parse_selection_indices("3, 1", 3).unwrap(), vec![2, 0]);
-        assert!(parse_selection_indices("0", 3).is_err());
-        assert!(parse_selection_indices("4", 3).is_err());
-        assert!(parse_selection_indices("1,1", 3).is_err());
-        assert!(parse_selection_indices("one", 3).is_err());
-    }
-
-    #[cfg(target_os = "windows")]
-    #[test]
-    fn parses_fzf_screenshot_selection() {
-        let items = vec![
-            PathBuf::from(r"C:\shots\Screenshot one.png"),
-            PathBuf::from(r"C:\shots\Screenshot two.png"),
-        ];
-        let (key, selected) =
-            parse_fzf_output("\nScreenshot two.png\r\nScreenshot one.png\r\n", &items).unwrap();
-
-        assert_eq!(key, "");
-        assert_eq!(selected, vec![items[1].clone(), items[0].clone()]);
-        assert!(parse_fzf_output("\nmissing.png\n", &items).is_err());
     }
 
     #[cfg(target_os = "windows")]

@@ -8,3 +8,6 @@ license = "MIT"
 [[bin]]
 name = "scrnshrt"
 path = "src/main.rs"
+
+[target.'cfg(any(target_os = "windows", target_os = "linux"))'.dependencies]
+crossterm = "0.29.0"

@@ -1,6 +1,6 @@
 # scrnshrt
 
-A fast, zero-dependency Rust command-line utility for finding, copying, opening, picking, and cleaning up screenshots on macOS, Windows, and Linux.
+A fast Rust command-line utility for finding, copying, opening, picking, and cleaning up screenshots on macOS, Windows, and Linux.
 
 `scrnshrt` also makes it easy to include screenshots in coding-agent conversations: copy a screenshot path and paste it into Claude Code, Codex, GitHub Copilot, Antigravity, or your shell workflow. Interactive mode lets you choose one or more screenshots first.
 
@@ -8,12 +8,12 @@ A fast, zero-dependency Rust command-line utility for finding, copying, opening,
 
 ## Features
 
-- **Zero Rust dependencies** — uses the Rust standard library and native desktop utilities.
+- **Small dependency footprint** — uses Crossterm for consistent interactive terminal controls and native desktop utilities for platform integration.
 - **macOS detection** — respects `com.apple.screencapture` settings and recognizes screenshot metadata, including localized or renamed files.
 - **Windows detection** — defaults to `%USERPROFILE%\OneDrive\Pictures\Screenshots`; set `SCRNSHRT_DIR` to use another folder.
 - **Linux detection** — uses the XDG Pictures directory, preferring its `Screenshots` subdirectory when present; set `SCRNSHRT_DIR` to use another folder.
 - **Clipboard and pipelines** — copies the selected absolute path or paths to the clipboard and prints them to `stdout`, making them easy to paste into an agent prompt or pass to another command.
-- **Interactive picker (`-i`)** — offers a Vim-style multi-select picker on macOS and a numbered console picker on Windows and Linux; all can open or remove screenshots.
+- **Interactive picker (`-i`)** — provides the same live fuzzy-search multi-select picker and keybindings on macOS, Windows, and Linux.
 - **Safe deletion** — moves files to the macOS Trash, Windows Recycle Bin, or Linux Trash instead of permanently deleting them.
 
 ---
@@ -110,50 +110,37 @@ scrnshrt -d
 
 ## Interactive Mode (`-i` / `--interactive`)
 
-On macOS, interactive mode renders to `/dev/tty` inside an alternate screen buffer. On Windows, it uses `fzf` for a full-screen fuzzy picker when `fzf` is installed; otherwise, it falls back to the numbered console picker. Windows and Linux numbered pickers can open or move selected screenshots to Trash. In all modes, only the final selected path or paths are written to `stdout`, so the command can be used in pipelines.
+Interactive mode uses a full-screen terminal picker on macOS, Windows, and Linux. It writes only the final selected paths to `stdout`, so it can be used in pipelines.
 
-### macOS Keybindings
+### Keybindings
 
 | Key | Action |
 | --- | --- |
+| `/` | Toggle search mode |
 | `j` / `Down` / `Ctrl-N` | Move cursor down |
 | `k` / `Up` / `Ctrl-P` | Move cursor up |
 | `Ctrl-D` / `PageDown` | Move down half a page |
 | `Ctrl-U` / `PageUp` | Move up half a page |
 | `gg` / `Home` | Jump to the top of the list |
 | `G` / `End` | Jump to the bottom of the list |
-| `Space` | Toggle selection on the current item (recording selection order) and advance the cursor |
-| `v` | Open the **last-selected** screenshot in Preview (or the highlighted item if nothing is selected) |
-| `d` | Move selected screenshots to the Trash (or the highlighted item if nothing is selected) and refresh the list |
-| `Enter` | Exit, copy selected absolute paths to the pasteboard, and print them to `stdout` (falls back to the highlighted item if nothing is selected) |
-| `q` / `Esc` / `Ctrl-C` | Cancel without modifying the pasteboard or printing to `stdout` (exits with status `130`) |
+| `Space` / `Tab` | Toggle selection on the current item (recording selection order) and advance the cursor |
+| `o` | Open the **last-selected** screenshot in Preview with the Markup toolbar (or the highlighted item if nothing is selected) |
+| `r` | Rename the highlighted screenshot; type a new name without the extension, then press `Enter` (the extension is kept) or `Esc` to cancel |
+| `d` | Move selected screenshots to the Trash/Recycle Bin (or the highlighted item if nothing is selected) and refresh the list |
+| `Enter` | Exit, copy selected absolute paths to the clipboard, and print them to `stdout` (falls back to the highlighted item if nothing is selected) |
+| `q` / `Esc` / `Ctrl-C` | Cancel without modifying the clipboard or printing to `stdout` (exits with status `130`) |
 
-### Windows Picker
-
-When `fzf` is available on `PATH`, the Windows picker supports fuzzy search, multi-select, and these actions:
-
-| Key | Action |
-| --- | --- |
-| `j` / `k` | Move down / up |
-| `Space` / `Tab` | Toggle selection and move down |
-| `Enter` | Copy selected paths (or the current item) to the clipboard and `stdout` |
-| `v` | Open the selected screenshot |
-| `d` | Move selected screenshots to the Recycle Bin |
-| `q` / `Esc` | Cancel |
-
-Without `fzf`, the numbered console picker remains available. `yazi` is a full-screen file manager; `fzf` is used here as the focused picker.
+While search mode is active, printable text fuzzy-filters filenames, `Backspace` removes the last character, and `/` leaves search mode while keeping the filter. Press `/` again to resume editing the query; `Esc` clears the filter and exits search mode. Arrow keys and `Ctrl-J` / `Ctrl-K` can still move the cursor while searching. These bindings work consistently on macOS, Windows, and Linux.
 
 ### Output Format
 
-In the macOS picker, pressing `Enter` wraps each selected path in double quotes (escaping `\` and `"`) and joins them with `, ` in selection order:
+In the picker, pressing `Enter` wraps each selected path in double quotes (escaping `\` and `"`) and joins them with `, ` in selection order:
 
 ```text
 "/Users/you/Desktop/Screenshot 2026-12-18 at 6.32.10 PM.png", "/Users/you/Desktop/Screenshot 2026-12-18 at 6.16.39 PM.png"
 ```
 
-On Windows, enter numbers such as `1,3` to copy selections, `v 2` to open a screenshot, `d 1,3` to move selections to the Recycle Bin, or `q` to quit. Press Enter without a selection to choose the newest screenshot.
-
-When multiple screenshots are selected in the macOS picker, the most recently selected item is marked with `[*]` (others with `[x]`) so you can immediately tell which file `v` will open.
+When multiple screenshots are selected, the most recently selected item is marked with `[*]` (others with `[x]`) so you can immediately tell which file `o` will open.
 
 ---
 
